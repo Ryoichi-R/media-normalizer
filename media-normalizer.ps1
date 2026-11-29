@@ -22,10 +22,10 @@ param(
 )
 
 $moduleRoot = Join-Path $PSScriptRoot 'lib'
-Import-Module (Join-Path $moduleRoot 'MediaNormalizer.Platform.psm1') -Force -DisableNameChecking
-Import-Module (Join-Path $moduleRoot 'MediaNormalizer.Probe.psm1') -Force
-Import-Module (Join-Path $moduleRoot 'MediaNormalizer.Progress.psm1') -Force
-Import-Module (Join-Path $moduleRoot 'MediaNormalizer.Core.psm1') -Force
+Import-Module (Join-Path $moduleRoot 'MediaNormalizer.Platform.psm1') -Force -DisableNameChecking -ErrorAction Stop
+Import-Module (Join-Path $moduleRoot 'MediaNormalizer.Probe.psm1') -Force -ErrorAction Stop
+Import-Module (Join-Path $moduleRoot 'MediaNormalizer.Progress.psm1') -Force -ErrorAction Stop
+Import-Module (Join-Path $moduleRoot 'MediaNormalizer.Core.psm1') -Force -ErrorAction Stop
 
 # 同梱modeでは子processとThreadJobへ固定runtimeの実体pathを渡す。
 if (-not [string]::IsNullOrWhiteSpace($env:MEDIA_NORMALIZER_RUNTIME_ROOT)) {

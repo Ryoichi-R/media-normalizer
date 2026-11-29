@@ -1693,13 +1693,24 @@ function Invoke-MediaNormalizerProcess {
                 $stdinTmp = [IO.Path]::GetTempFileName()
                 $inputRedirect.RedirectStandardInput = $stdinTmp
             }
-            $proc = Start-Process @inputRedirect `
-                -FilePath $FilePath `
-                -ArgumentList (ConvertTo-ProcessArgumentList -Arguments $effectiveArguments) `
-                -NoNewWindow `
-                -PassThru `
-                -RedirectStandardOutput $stdoutTmp `
-                -RedirectStandardError $stderrTmp
+            # Concurrent Start-Process calls can inherit another slot's standard stream handles.
+            $launchGate = if ($parallel) { $State.ParallelChannel.LaunchGate }
+            if ($launchGate) { [Threading.Monitor]::Enter($launchGate) }
+            try {
+                $proc = Start-Process @inputRedirect `
+                    -FilePath $FilePath `
+                    -ArgumentList (ConvertTo-ProcessArgumentList -Arguments $effectiveArguments) `
+                    -NoNewWindow `
+                    -PassThru `
+                    -RedirectStandardOutput $stdoutTmp `
+                    -RedirectStandardError $stderrTmp
+            } finally {
+                if ($launchGate) { [Threading.Monitor]::Exit($launchGate) }
+            }
+            if ($PSVersionTable.PSVersion.Major -lt 6 -and $proc -is [Diagnostics.Process]) {
+                # Windows PowerShell 5.1 requires retaining the handle to read ExitCode after exit.
+                $null = $proc.Handle
+            }
             if ($workerContext -or ($parallel -and $State.ParallelChannel.HostRegistration)) {
                 try { $processStartedAtUtc = Get-MediaNormalizerProcessStartUtc -Process $proc }
                 catch { if ($workerContext) { $workerContext.RecoveryRequired = $true }; throw }
@@ -1957,7 +1968,8 @@ function Test-FfmpegNormalizePython {
     param([Parameter(Mandatory)][string]$Command)
 
     try {
-        $null = & $Command -c 'import ffmpeg_normalize' 2>&1
+        # Give the import probe its own stdin so it cannot consume worker commands.
+        $null = '' | & $Command -c 'import ffmpeg_normalize' 2>&1
         return $LASTEXITCODE -eq 0
     }
     catch {
@@ -3208,6 +3220,7 @@ function Invoke-NormalizationParallelStage {
     $requests = [Collections.Concurrent.ConcurrentQueue[object]]::new()
     $display = [Collections.Concurrent.ConcurrentQueue[object]]::new()
     $control.Display = $display
+    $launchGate = [object]::new()
     $groups = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
     $directories = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
     $canProveDirectoryGroups = $true
@@ -3215,7 +3228,7 @@ function Invoke-NormalizationParallelStage {
         $State.NextWorkId++
         $job = @{
             Id = $State.NextWorkId; Path = $file.FullName; Duration = Get-NormalizationCurrentDuration -State $State -File $file
-            Route = $null; RouteError = $null; Inventory = if ($InputInventories) { $InputInventories[$file.FullName] }
+            Route = $null; RouteError = $null; Inventory = $(if ($InputInventories) { $InputInventories[$file.FullName] })
             Previous = $null; Group = $null; ReservationResolved = $false; FinalPath = $null; Record = $null
             TemporaryPaths = [Collections.Generic.List[string]]::new()
         }
@@ -3328,7 +3341,7 @@ function Invoke-NormalizationParallelStage {
                             fileIndex = $job.Id; total = $State.ProgressTotal
                         }
                     }
-                    $channel = @{ WorkId = $job.Id; Requests = $requests; Display = $display; HostRegistration = $null -ne $workerContext }
+                    $channel = @{ WorkId = $job.Id; Requests = $requests; Display = $display; LaunchGate = $launchGate; HostRegistration = $null -ne $workerContext }
                     $shell = [PowerShell]::Create()
                     try {
                         $shell.RunspacePool = $pool

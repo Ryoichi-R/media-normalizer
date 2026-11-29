@@ -205,13 +205,19 @@ Describe 'Windows settings version window' -Tag WindowsOnly {
             $owner=New-Object System.Windows.Forms.Form
             try {
                 $owner.Show()
-                Show-AppSettings -Owner $owner
-                Show-AppSettings -Owner $owner
+                $state = [pscustomobject]@{ MaxParallelFiles = 2; OperationState = 'Idle' }
+                Show-AppSettings -Owner $owner -State $state
+                Show-AppSettings -Owner $owner -State $state
                 $owner.OwnedForms.Count | Should -Be 1
                 $dialog=$owner.OwnedForms[0]
                 $dialog.Text | Should -Be '設定'
                 $text=@($dialog.Controls[0].Controls | Where-Object { $_ -is [Windows.Forms.TextBox] })[0]
                 $text.Lines.Count | Should -Be 6
+                $parallel = @($dialog.Controls[0].Controls | Where-Object { $_ -is [Windows.Forms.ComboBox] })[0]
+                @($parallel.Items) -join ',' | Should -Be '1,2'
+                $parallel.SelectedItem | Should -Be '2'
+                $parallel.SelectedItem = '1'
+                $state.MaxParallelFiles | Should -Be 1
             } finally { $owner.Dispose() }
         }
     }

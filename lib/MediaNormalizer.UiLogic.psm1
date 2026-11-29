@@ -437,16 +437,15 @@ function Write-LogBuffer {
 }
 
 function Start-LogTimer {
-    param([Parameter(Mandatory)][pscustomobject]$State)
+    param([Parameter(Mandatory)][pscustomobject]$State, [Parameter(Mandatory)][scriptblock]$ReceiveOperationEvents)
     if ($State.LogTimer) { return }
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 100
     $stateRef = $State
     [scriptblock]$writeLogBufferFn = ${function:Write-LogBuffer}
-    [scriptblock]$receiveOperationEventsFn = ${function:Receive-UiOperationEvents}
     $timer.Add_Tick({
         if ($stateRef.OperationState -ne 'Idle') {
-            & $receiveOperationEventsFn -State $stateRef
+            & $ReceiveOperationEvents -State $stateRef
         }
         & $writeLogBufferFn -State $stateRef
     }.GetNewClosure())

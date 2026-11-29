@@ -25,6 +25,66 @@ AfterAll {
     }
 }
 
+Describe 'Windows PowerShell 5.1 compatibility' -Tag WindowsOnly -Skip:([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+    It 'parses the entry point and Windows runtime modules with the 5.1 parser' {
+        $projectRoot = [IO.Path]::GetFullPath((Join-Path $script:libRoot '..'))
+        $parserScript = Join-Path $TestDrive 'check-legacy-parser.ps1'
+        {
+            param([string]$ProjectRoot)
+            $files = @(Join-Path $ProjectRoot 'media-normalizer.ps1')
+            foreach ($module in 'Platform', 'Probe', 'Progress', 'Core', 'Ui', 'UiLogic') {
+                $files += Join-Path $ProjectRoot "lib/MediaNormalizer.$module.psm1"
+            }
+            $hasErrors = $false
+            foreach ($file in $files) {
+                $tokens = $null
+                $errors = $null
+                $null = [Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
+                if ($errors) {
+                    $hasErrors = $true
+                    $errors | ForEach-Object { Write-Output "$file : $($_.Message)" }
+                }
+            }
+            if ($hasErrors) { exit 1 }
+        }.ToString() | Set-Content -LiteralPath $parserScript -Encoding utf8
+        $output = & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $parserScript -ProjectRoot $projectRoot
+        $LASTEXITCODE | Should -Be 0 -Because ($output -join [Environment]::NewLine)
+    }
+
+    It 'returns a nonzero exit code when a CLI startup module is missing' {
+        $projectRoot = [IO.Path]::GetFullPath((Join-Path $script:libRoot '..'))
+        $isolatedLib = Join-Path $TestDrive 'lib'
+        $null = New-Item -ItemType Directory -Path $isolatedLib
+        $entry = Join-Path $TestDrive 'media-normalizer.ps1'
+        Copy-Item -LiteralPath (Join-Path $projectRoot 'media-normalizer.ps1') -Destination $entry
+        foreach ($module in 'Platform', 'Probe', 'Progress') {
+            Copy-Item -LiteralPath (Join-Path $script:libRoot "MediaNormalizer.$module.psm1") -Destination $isolatedLib
+        }
+        $output = & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $entry -Cli -InputDir $TestDrive -OutputDir $TestDrive 2>&1
+        $LASTEXITCODE | Should -Not -Be 0
+        ($output -join [Environment]::NewLine) | Should -Match 'MediaNormalizer\.Core\.psm1'
+    }
+
+    It 'preserves native process exit codes in Windows PowerShell 5.1' {
+        $check = Join-Path $TestDrive 'check-legacy-process.ps1'
+        {
+            param([string]$LibRoot)
+            $ErrorActionPreference = 'Stop'
+            Import-Module (Join-Path $LibRoot 'MediaNormalizer.Core.psm1') -Force
+            Import-Module (Join-Path $LibRoot 'MediaNormalizer.Progress.psm1') -Force
+            $process = & (Get-Module MediaNormalizer.Core) {
+                $state = New-MediaNormalizerState
+                Invoke-MediaNormalizerProcess -FilePath (Get-Command powershell.exe).Source -Arguments @(
+                    '-NoLogo', '-NoProfile', '-Command', 'exit 7'
+                ) -State $state -PhaseLabel 'exit code test' -CliMode
+            }
+            if ($process.ExitCode -ne 7) { throw "Expected exit code 7, got '$($process.ExitCode)'." }
+        }.ToString() | Set-Content -LiteralPath $check -Encoding utf8
+        $output = & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $check -LibRoot $script:libRoot 2>&1
+        $LASTEXITCODE | Should -Be 0 -Because ($output -join [Environment]::NewLine)
+    }
+}
+
 Describe 'MediaNormalizer.Core coverage contracts' {
     It 'retries temporary-file cleanup after a transient remove failure' {
         InModuleScope MediaNormalizer.Core {

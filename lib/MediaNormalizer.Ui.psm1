@@ -352,6 +352,15 @@ $script:UiNormalizeWorker = {
                     (Test-StageReportFailure -Result $_)
                 }).Count -gt 0) { 'Failed' }
         else { 'Succeeded' }
+        if ($reason -eq 'Cancelled') {
+            # The GUI report includes started work only, across all stages.
+            $started = $coreState.ReportRecords.Count
+            $cancelled = @($coreState.ReportRecords | Where-Object action -eq 'cancelled').Count
+            [void]$events.Enqueue([pscustomobject]@{
+                    Type = 'CancelledProgress'; OperationId = $operationId; Current = $started - $cancelled
+                    Total = $overallTotal; Cancelled = $cancelled; NotStarted = $overallTotal - $started
+                })
+        }
         [void]$events.Enqueue([pscustomobject]@{ Type = 'Completed'; OperationId = $operationId; Reason = $reason; Result = $stageResults.ToArray(); At = [DateTime]::UtcNow })
     } catch {
         [void]$events.Enqueue([pscustomobject]@{ Type = 'Completed'; OperationId = $operationId; Reason = 'Failed'; Detail = $_.Exception.Message; At = [DateTime]::UtcNow })
@@ -432,10 +441,14 @@ function Receive-UiOperationEvents {
                 $State.CurrentPhase = $nextPhase
                 $State.ActiveChildPid = $event.ChildPid
                 $State.LastHeartbeatAt = [datetime]$event.At
-                if ($State.Controls.ContainsKey('PnlProgressBg')) {
+                if ($State.Controls.ContainsKey('PnlProgressBg') -and $State.OperationState -ne 'Cancelling') {
                     $countsOnly = $event.PSObject.Properties['CountsOnly'] -and $event.CountsOnly
                     Update-Progress -State $State -Current ([int]$event.Current) -Total ([int]$event.Total) -CountsOnly:$countsOnly
                 }
+            }
+            'CancelledProgress' {
+                Update-Progress -State $State -Current $event.Current -Total $event.Total -CountsOnly
+                $State.Controls.LblProgress.Text += " | 処理中に取消 $($event.Cancelled)件・未着手 $($event.NotStarted)件"
             }
             'Work' {
                 $work = $event.Work
@@ -2058,7 +2071,7 @@ function New-MainForm {
     }
 
     # === Start log buffer flush timer ===
-    Start-LogTimer -State $State
+    Start-LogTimer -State $State -ReceiveOperationEvents ${function:Receive-UiOperationEvents}
 
     foreach ($w in $loadedSettings.Warnings) { Write-Log -State $State -Message $w }
 

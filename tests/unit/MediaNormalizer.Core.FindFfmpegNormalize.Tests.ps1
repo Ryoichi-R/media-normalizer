@@ -12,6 +12,19 @@ AfterAll {
 }
 
 Describe 'Find-FfmpegNormalize' {
+    It 'provides dedicated input to the Python import probe' {
+        $probe = Join-Path $TestDrive 'python-probe.ps1'
+        Set-Content $probe @'
+param([string]$c)
+if ($c -eq 'import ffmpeg_normalize' -and $MyInvocation.ExpectingInput) { exit 0 }
+exit 1
+'@
+        InModuleScope MediaNormalizer.Core -Parameters @{ probe = $probe } {
+            param($probe)
+            Test-FfmpegNormalizePython -Command $probe | Should -BeTrue
+        }
+    }
+
     Context 'ネイティブ ffmpeg-normalize ランチャが見つかる場合' {
         It '.exe を最優先で返す（拡張子なし引数なし）' {
             Mock -ModuleName MediaNormalizer.Core Get-Command {

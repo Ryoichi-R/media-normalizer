@@ -13,6 +13,28 @@ AfterAll {
     Remove-Module MediaNormalizer.Progress -Force -ErrorAction SilentlyContinue
 }
 
+Describe 'Parallel Windows process launch' {
+    It 'holds the shared launch gate for Start-Process and releases it on failure' {
+        InModuleScope MediaNormalizer.Core {
+            $state = New-MediaNormalizerState
+            $script:launchGateForTest = [object]::new()
+            $state.ParallelChannel = @{ LaunchGate = $script:launchGateForTest; HostRegistration = $false }
+            Mock Get-MediaNormalizerPlatform { 'Windows' }
+            Mock Invoke-NormalizationParentRequest {}
+            Mock Start-Process {
+                if (-not [Threading.Monitor]::IsEntered($script:launchGateForTest)) {
+                    throw 'Missing launch gate'
+                }
+                throw 'Synthetic launch failure'
+            }
+
+            { Invoke-MediaNormalizerProcess -FilePath 'test-ffmpeg.exe' -Arguments @('-version') -PhaseLabel 'fixture' -State $state } |
+                Should -Throw '*Synthetic launch failure*'
+            [Threading.Monitor]::IsEntered($script:launchGateForTest) | Should -BeFalse
+        }
+    }
+}
+
 Describe 'ConvertTo-ProcessArgumentList Windows quoting' {
     It '空白を含む引数を引用する' {
         InModuleScope MediaNormalizer.Core {
