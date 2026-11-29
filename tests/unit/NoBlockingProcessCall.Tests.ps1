@@ -140,7 +140,7 @@ Describe 'lib 内の外部プロセス直接待機 (NoBlockingProcessCall)' {
             @{ File = 'MediaNormalizer.Core.psm1'; Function = 'Invoke-MediaNormalizerProcess'; Pattern = '\$proc\.WaitForExit\('; Reason = 'runner実装本体・停止確認後cleanup'; TodoId = $null }
             @{ File = 'MediaNormalizer.Core.psm1'; Function = 'Invoke-MediaNormalizerProcess'; Pattern = '&\s*\$outputPump(?:\s|$)'; Reason = 'POSIX stdout/stderr pump'; TodoId = $null }
             @{ File = 'MediaNormalizer.Core.psm1'; Function = 'Test-FfmpegNormalizePython'; Pattern = '&\s*\$Command\s'; Reason = '-c import の即時終了チェック'; TodoId = $null }
-            @{ File = 'MediaNormalizer.Core.psm1'; Function = 'Invoke-NormalizeCli'; Pattern = 'taskkill\.exe /T /F /PID \$state\.RunningProcess\.Id'; Reason = 'CLI終了時の後始末。終了コード上書き問題と併せて扱う'; TodoId = 'MN-2' }
+            @{ File = 'MediaNormalizer.Core.psm1'; Function = 'Invoke-NormalizeCli'; Pattern = 'taskkill\.exe /T /F /PID \$process\.Id'; Reason = 'CLI終了時の後始末。終了コード上書き問題と併せて扱う'; TodoId = 'MN-2' }
             @{ File = 'MediaNormalizer.Probe.psm1'; Function = 'Get-MediaDuration'; Pattern = '&\s*\$ffprobePath\s'; Reason = '一覧スキャン経路'; TodoId = 'MN-5' }
             @{ File = 'MediaNormalizer.Ui.psm1'; Function = '$script:ProbeScriptBlock'; Pattern = '&\s*ffprobe\s'; Reason = 'ThreadJob 内で別スレッド実行のため UI をブロックしない'; TodoId = 'MN-5' }
         )

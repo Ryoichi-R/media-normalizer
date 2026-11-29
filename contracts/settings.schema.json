@@ -27,6 +27,7 @@
       "enum": ["audio", "video", "both", null],
       "default": "audio"
     },
+    "maxParallelFiles": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 },
     "lastOutputSelection": {
       "enum": ["auto", "mp4", "original-video", "audio-and-video", "mp3", "m4a", "aac", "flac", "wav", "opus", "ogg"]
     }

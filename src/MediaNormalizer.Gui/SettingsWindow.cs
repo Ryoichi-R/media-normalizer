@@ -11,14 +11,26 @@ public sealed class SettingsWindow : Window
     private readonly Func<string, Task>? _copyText;
     public string InformationText { get; }
 
-    public SettingsWindow(AppBuildInfo info, Func<string, Task>? copyText = null)
+    public SettingsWindow(AppBuildInfo info, Func<string, Task>? copyText = null,
+        int maxParallelFiles = SettingsStore.DefaultMaxParallelFiles, Action<int>? changeParallelFiles = null)
     {
         ArgumentNullException.ThrowIfNull(info);
         _copyText = copyText;
         InformationText = info.GetDisplayText();
-        Title = "設定"; Width = 620; Height = 390; MinWidth = 430; MinHeight = 330;
+        Title = "設定"; Width = 620; Height = 450; MinWidth = 430; MinHeight = 330;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         var body = new StackPanel { Margin = new Thickness(20), Spacing = 12 };
+        if (changeParallelFiles is not null)
+        {
+            var label = new TextBlock { Text = "同時に処理するファイル数" };
+            var choice = new ComboBox { ItemsSource = new[] { 1, 2 }, SelectedIndex = maxParallelFiles - 1 };
+            choice.SelectionChanged += (_, _) =>
+            {
+                if (choice.SelectedItem is int count) changeParallelFiles(count);
+            };
+            body.Children.Add(label);
+            body.Children.Add(choice);
+        }
         body.Children.Add(new TextBlock { Text = "バージョン情報", FontSize = 20 });
         body.Children.Add(new TextBox { Text = InformationText, IsReadOnly = true, AcceptsReturn = true, TextWrapping = Avalonia.Media.TextWrapping.Wrap });
         if (!info.IsComplete) body.Children.Add(new TextBlock { Text = "ビルド情報の一部を取得できません。", TextWrapping = Avalonia.Media.TextWrapping.Wrap });

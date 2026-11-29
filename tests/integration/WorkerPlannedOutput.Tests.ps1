@@ -30,9 +30,9 @@ BeforeAll {
     }
 
     function Invoke-PlannedWorker {
-        param([Collections.IDictionary]$Command, [scriptblock]$OnEvent, [int]$TimeoutSeconds = 180)
+        param([Collections.IDictionary]$Command, [scriptblock]$OnEvent, [scriptblock]$OnRegistration, [int]$TimeoutSeconds = 180)
         $result = Invoke-WorkerProtocolCommand -WorkerPath $script:workerPath -StorageRoot (Join-Path $TestDrive 'state') `
-            -Command $Command -OnEvent $OnEvent -TimeoutSeconds $TimeoutSeconds
+            -Command $Command -OnEvent $OnEvent -OnRegistration $OnRegistration -TimeoutSeconds $TimeoutSeconds
         $invalid = @($result.Events | Where-Object { -not (Test-MediaNormalizerWorkerEvent -Message $_).IsValid })
         $invalid | Should -BeNullOrEmpty -Because 'every worker event must satisfy the protocol contract'
         return $result
@@ -95,6 +95,176 @@ $script:toolsAvailable = [bool](Get-Command ffmpeg -ErrorAction SilentlyContinue
 $script:posix = -not $IsWindows
 
 Describe 'Planned output selection through the worker' -Tag 'Integration' -Skip:(-not $script:toolsAvailable) {
+    It 'assigns both same-name speed jobs unique work files and accepts reversed registration ACKs' {
+        $root = Join-Path $TestDrive 'parallel-same-name'
+        $a = New-ToneMedia (Join-Path $root 'in/a/same.wav') 420
+        $b = New-ToneMedia (Join-Path $root 'in/b/same.wav') 710
+        $c = New-ToneMedia (Join-Path $root 'in/c/third.wav') 810
+        $sources = @($a, $b, $c)
+        $sourceHashes = @(Get-FileHash -LiteralPath $sources | ForEach-Object Hash)
+        $scan = New-WorkerPlannedScanCommand -Paths @((Join-Path $root 'in')) -OutputSelection wav `
+            -OutputDir (Join-Path $root 'out') -PreserveHierarchy:$false
+        $scanned = Invoke-PlannedScan $scan
+        $serial = New-WorkerPlannedNormalizeCommand -Scan $scan -ScanResult $scanned -SelectedPaths $sources -SpeedPercent 120
+        $serial.maxParallelFiles = 1
+        $serialResult = Invoke-PlannedWorker $serial
+        $serialResult.ExitCode | Should -Be 0 -Because ($serialResult.Events | Where-Object type -eq "error" | ConvertTo-Json -Compress)
+
+        $parallel = New-WorkerPlannedNormalizeCommand -Scan $scan -ScanResult $scanned -SelectedPaths $sources -SpeedPercent 120
+        $parallel.maxParallelFiles = 2
+        $parallel.outputDir = Join-Path $root 'parallel-out'
+        $hold = [Collections.Generic.List[object]]::new()
+        $result = Invoke-PlannedWorker $parallel -OnRegistration {
+            param($workerEvent, $ack, $send)
+            if ($workerEvent.type -eq 'temporary-output' -and $workerEvent.role -eq 'speed' -and $hold.Count -lt 2) {
+                $hold.Add($ack)
+                if ($hold.Count -eq 2) {
+                    & $send $hold[1]
+                    & $send $hold[0]
+                }
+            } else { & $send $ack }
+        }
+        $result.ExitCode | Should -Be 0 -Because ($result.Events | Where-Object type -eq "error" | ConvertTo-Json -Compress)
+        $hold.Count | Should -Be 2
+        $starts = @($result.Events | Where-Object type -eq 'file-start')
+        $finishes = @($result.Events | Where-Object type -eq 'file-done')
+        $starts.workId | Should -Be @(1, 2, 3)
+        $finishes.mode | Should -Be @('audio', 'audio', 'audio')
+        $types = @($result.Events | Where-Object { $_.type -in @('file-start', 'file-done') } | ForEach-Object type)
+        $types[0..2] | Should -Be @('file-start', 'file-start', 'file-done')
+        $paths = @($result.Events | Where-Object type -eq 'temporary-output' | ForEach-Object temporaryPath)
+        $paths.Count | Should -Be 6
+        @($paths | Sort-Object -Unique).Count | Should -Be 6
+        @($paths | Where-Object { Test-Path -LiteralPath $_ }).Count | Should -Be 0
+        $serialReport = Get-Content -LiteralPath (Get-RunDone $serialResult).reportPath -Raw | ConvertFrom-Json
+        $parallelReport = Get-Content -LiteralPath (Get-RunDone $result).reportPath -Raw | ConvertFrom-Json
+        $parallelReport.files.inputPath | Should -Be $serialReport.files.inputPath
+        @($parallelReport.files | ForEach-Object { [IO.Path]::GetFileName($_.outputPath) }) |
+            Should -Be @($serialReport.files | ForEach-Object { [IO.Path]::GetFileName($_.outputPath) })
+        $parallelReport.files.action | Should -Be $serialReport.files.action
+        @($parallelReport.files | ForEach-Object { (Get-FileHash -LiteralPath $_.outputPath).Hash }) |
+            Should -Be @($serialReport.files | ForEach-Object { (Get-FileHash -LiteralPath $_.outputPath).Hash })
+        @(Get-FileHash -LiteralPath $sources | ForEach-Object Hash) | Should -Be $sourceHashes
+        $lastProgress = @($result.Events | Where-Object { $_.type -eq 'progress' -and $_.Contains('completed') })[-1]
+        $lastProgress.completed | Should -Be 3
+        $lastProgress.total | Should -Be 3
+        $lastProgress.eta | Should -BeNullOrEmpty
+    }
+
+    It 'counts a preflight failure without a start event and records it before the surviving input' {
+        $root = Join-Path $TestDrive 'parallel-preflight'
+        $a = New-ToneMedia (Join-Path $root 'a.wav')
+        $b = New-ToneMedia (Join-Path $root 'b.wav')
+        $scan = New-WorkerPlannedScanCommand -Paths @($a, $b) -OutputSelection wav `
+            -OutputDir (Join-Path $root 'out') -AnalyzeOnly
+        $scanned = Invoke-PlannedScan $scan
+        $command = New-WorkerPlannedNormalizeCommand -Scan $scan -ScanResult $scanned -SelectedPaths @($a, $b)
+        $command.maxParallelFiles = 2
+        [IO.File]::AppendAllText($b, 'changed after scan')
+        $result = Invoke-PlannedWorker $command
+        $result.ExitCode | Should -Be 1
+        $fail = Get-FileDone $result $b
+        $fail.mode | Should -BeNullOrEmpty
+        $fail.workId | Should -Be 1
+        $fail.status | Should -Be 'failed'
+        @($result.Events | Where-Object type -eq 'file-start').inputPath | Should -Be $a
+        $overall = @($result.Events | Where-Object { $_.type -eq 'progress' -and $_.Contains('completed') })
+        $overall[0].completed | Should -Be 1
+        $overall[0].total | Should -Be 2
+        $overall[-1].completed | Should -Be 2
+        $report = Get-Content -LiteralPath (Get-RunDone $result).reportPath -Raw | ConvertFrom-Json
+        $report.files.inputPath | Should -Be @($b, $a)
+    }
+
+    It 'wakes both ACK waiters and recovers their processes when cancelled' -Skip:(-not $script:posix) {
+        $root = Join-Path $TestDrive 'parallel-cancel'
+        $a = New-ToneMedia (Join-Path $root 'a.wav')
+        $b = New-ToneMedia (Join-Path $root 'b.wav')
+        $scan = New-WorkerPlannedScanCommand -Paths @($a, $b) -OutputSelection wav `
+            -OutputDir (Join-Path $root 'out') -AnalyzeOnly
+        $scanned = Invoke-PlannedScan $scan
+        $command = New-WorkerPlannedNormalizeCommand -Scan $scan -ScanResult $scanned -SelectedPaths @($a, $b)
+        $command.maxParallelFiles = 2
+        $starts = [Collections.Generic.List[object]]::new()
+        $seenWork = [pscustomobject]@{ Started = 0 }
+        $result = Invoke-PlannedWorker $command -OnEvent {
+            param($workerEvent, $send)
+            if ($workerEvent.type -eq 'file-start') { $seenWork.Started++ }
+        } -OnRegistration {
+            param($workerEvent, $ack, $send)
+            if ($workerEvent.type -eq 'process-started' -and $seenWork.Started -eq 2) {
+                $starts.Add($workerEvent)
+                if ($starts.Count -eq 2) {
+                    & $send @{ schemaVersion = 1; id = [guid]::NewGuid().ToString(); cmd = 'cancel'; runId = $command.runId }
+                }
+            } else { & $send $ack }
+        } -TimeoutSeconds 45
+        $result.ExitCode | Should -Be 130 -Because ($result.Events | Where-Object type -eq "error" | ConvertTo-Json -Compress)
+        $starts.Count | Should -Be 2
+        (Get-RunDone $result).cancelled | Should -Be 2
+        foreach ($registration in $starts) {
+            Get-Process -Id $registration.processId -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+        }
+    }
+
+    It 'preserves the outputs allowed by cancel/commit order (<Order>)' -ForEach @(
+        @{ Order = 'before' }, @{ Order = 'after' }
+    ) -Skip:(-not $script:posix) {
+        $root = Join-Path $TestDrive "parallel-commit-$Order"
+        $a = New-ToneMedia (Join-Path $root 'in/a.wav') 420
+        $b = New-ToneMedia (Join-Path $root 'in/b.wav') 710
+        $originalHashes = @(Get-FileHash -LiteralPath @($a, $b) | ForEach-Object Hash)
+        $out = (New-Item -ItemType Directory (Join-Path $root 'out') -Force).FullName
+        $destinations = @((Join-Path $out 'a.wav'), (Join-Path $out 'b.wav'))
+        [IO.File]::Copy($a, $destinations[0])
+        [IO.File]::Copy($b, $destinations[1])
+        $scan = New-WorkerPlannedScanCommand -Paths @($a, $b) -OutputSelection wav -OutputDir $out -CollisionPolicy overwrite
+        $scanned = Invoke-PlannedScan $scan
+        $command = New-WorkerPlannedNormalizeCommand -Scan $scan -ScanResult $scanned -SelectedPaths @($a, $b)
+        $command.maxParallelFiles = 2
+        $command.skipIfNormalized = $false
+        $cancelCommand = @{ schemaVersion = 1; id = [guid]::NewGuid().ToString(); cmd = 'cancel'; runId = $command.runId }
+        $workingPaths = @{}
+        $verificationTokens = @{}
+        $held = [Collections.Generic.List[object]]::new()
+        $result = Invoke-PlannedWorker $command -OnEvent {
+            param($workerEvent, $send)
+            if ($workerEvent.type -eq 'temporary-output' -and $workerEvent.role -eq 'primary') {
+                $workingPaths[$workerEvent.temporaryPath] = $workerEvent.inputPath
+            }
+            if ($workerEvent.type -eq 'process-starting' -and @($workerEvent.arguments -like '*loudnorm=*').Count -gt 0) {
+                foreach ($argument in $workerEvent.arguments) {
+                    if ($workingPaths.ContainsKey($argument)) {
+                        $verificationTokens[$workerEvent.processToken] = $workingPaths[$argument]
+                    }
+                }
+            }
+            if ($Order -eq 'after' -and $workerEvent.type -eq 'file-done' -and $workerEvent.inputPath -ceq $a) {
+                & $send $cancelCommand
+            }
+        } -OnRegistration {
+            param($workerEvent, $ack, $send)
+            if ($workerEvent.type -eq 'process-started' -and $verificationTokens.ContainsKey($workerEvent.processToken) -and
+                ($Order -eq 'before' -or $verificationTokens[$workerEvent.processToken] -ceq $b)) {
+                $held.Add($ack)
+                if ($Order -eq 'before' -and $held.Count -eq 2) { & $send $cancelCommand }
+            } else { & $send $ack }
+        } -TimeoutSeconds 45
+        $result.ExitCode | Should -Be 130
+        (Get-FileDone $result $b).status | Should -Be 'cancelled'
+        (Get-FileHash -LiteralPath $destinations[1]).Hash | Should -Be $originalHashes[1]
+        if ($Order -eq 'before') {
+            $held.Count | Should -Be 2
+            (Get-FileDone $result $a).status | Should -Be 'cancelled'
+            (Get-FileHash -LiteralPath $destinations[0]).Hash | Should -Be $originalHashes[0]
+        } else {
+            (Get-FileDone $result $a).status | Should -Be 'normalized'
+            (Get-FileHash -LiteralPath $destinations[0]).Hash | Should -Not -Be $originalHashes[0]
+        }
+        @(Get-FileHash -LiteralPath @($a, $b) | ForEach-Object Hash) | Should -Be $originalHashes
+        @($workingPaths.Keys | Where-Object { Test-Path -LiteralPath $_ }).Count | Should -Be 0
+    }
+
     It 'reports target failure without replacing an output, and reports a separate report-write failure' {
         $source = New-ToneMedia (Join-Path $TestDrive 'quality/in/tone.wav')
         $outputDir = (New-Item -ItemType Directory (Join-Path $TestDrive 'quality/out') -Force).FullName

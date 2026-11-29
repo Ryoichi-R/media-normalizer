@@ -91,6 +91,7 @@ function Read-Settings {
         }
     }
 
+    $values.MaxParallelFiles = Get-MediaNormalizerDefaultMaxParallelFiles
     if (-not (Test-Path -LiteralPath $path)) {
         return [pscustomobject]@{ Values = $values; ExtensionFields = $extensionFields; Warnings = $warnings.ToArray() }
     }
@@ -120,10 +121,19 @@ function Read-Settings {
 
     # Keep additive fields from schema-compatible settings files so an older frontend
     # can update known values without erasing fields written by another frontend/version.
-    $knownPropertyNames = @('version', 'inputDir', 'outputDir', 'lastPreset', 'lastMode')
+    $knownPropertyNames = @('version', 'inputDir', 'outputDir', 'lastPreset', 'lastMode', 'maxParallelFiles')
     foreach ($property in $json.PSObject.Properties) {
         if ($knownPropertyNames -notcontains $property.Name) {
             $extensionFields[$property.Name] = $property.Value
+        }
+    }
+
+    if ($propNames -contains 'maxParallelFiles') {
+        if (($json.maxParallelFiles -is [int] -or $json.maxParallelFiles -is [long]) -and
+            $json.maxParallelFiles -in @(1, 2)) {
+            $values.MaxParallelFiles = [int]$json.maxParallelFiles
+        } else {
+            $warnings.Add("[WARN ] 保存された同時処理ファイル数が不正なため、既定の $($values.MaxParallelFiles) 件で起動します。")
         }
     }
 
@@ -181,6 +191,7 @@ function Save-Settings {
         [string]$OutputDir,
         [string]$LastPreset,
         [string]$LastMode,
+        [ValidateRange(1, 2)][int]$MaxParallelFiles = (Get-MediaNormalizerDefaultMaxParallelFiles),
         [System.Collections.IDictionary]$ExtensionFields,
         [pscustomobject]$State,
         [string]$SettingsPath
@@ -208,9 +219,10 @@ function Save-Settings {
         outputDir  = $OutputDir
         lastPreset = $LastPreset
         lastMode   = $LastMode
+        maxParallelFiles = $MaxParallelFiles
     }
     if ($ExtensionFields) {
-        $knownPropertyNames = @('version', 'inputDir', 'outputDir', 'lastPreset', 'lastMode')
+        $knownPropertyNames = @('version', 'inputDir', 'outputDir', 'lastPreset', 'lastMode', 'maxParallelFiles')
         foreach ($field in $ExtensionFields.GetEnumerator()) {
             $fieldName = [string]$field.Key
             if (-not [string]::IsNullOrWhiteSpace($fieldName) -and $knownPropertyNames -notcontains $fieldName) {
@@ -457,7 +469,7 @@ function Write-ProcessOutputLog {
 }
 
 function Update-Progress {
-    param([Parameter(Mandatory)][pscustomobject]$State, [int]$Current, [int]$Total)
+    param([Parameter(Mandatory)][pscustomobject]$State, [int]$Current, [int]$Total, [switch]$CountsOnly)
     if ($Total -le 0) { return }
     $bg = $State.Controls.PnlProgressBg
     $fill = $State.Controls.PnlProgressFill
@@ -466,6 +478,8 @@ function Update-Progress {
     $fill.Width = [math]::Floor($bg.Width * $pct / 100)
 
     $base = "$Current / $Total 完了 ($pct%)"
+
+    if ($CountsOnly) { $lbl.Text = $base; return }
 
     if ($Current -ge $Total) {
         if ($State.ProcessingStartTime) {

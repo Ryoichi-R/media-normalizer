@@ -79,7 +79,7 @@ Describe 'Worker child process registration' -Tag 'PosixOnly' {
                     -State $s -CliMode -TrackElapsedForEta:$false -TrackPhaseProgress:$false
             }
         } | Should -Throw '*RECOVERY_REQUIRED*identity mismatch*'
-        $state.RunningProcess | Should -BeNullOrEmpty
+        $state.Processes.Count | Should -Be 0
         @($events | Where-Object type -eq 'process-started').Count | Should -Be 1
         @($events | Where-Object type -eq 'process-exited').Count | Should -Be 0
     }

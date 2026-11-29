@@ -712,12 +712,12 @@ public sealed class WorkerSupervisor : IDisposable
             "run-start" when message.TryGetProperty("outputSelection", out _) =>
                 (new[] { "schemaVersion", "type", "runId", "outputSelection" }, new[] { "schemaVersion", "type", "runId", "outputSelection" }),
             "run-start" => (new[] { "schemaVersion", "type", "runId", "mode" }, new[] { "schemaVersion", "type", "runId", "mode" }),
-            "file-start" => (new[] { "schemaVersion", "type", "runId", "fileIndex", "total", "inputPath" }, new[] { "schemaVersion", "type", "runId", "fileIndex", "total", "inputPath" }),
-            "progress" => (new[] { "schemaVersion", "type", "runId", "percent", "phase", "eta", "inputPath" }, new[] { "schemaVersion", "type", "runId", "percent", "phase", "eta", "inputPath" }),
-            "log" => (new[] { "schemaVersion", "type", "runId", "level", "message" }, new[] { "schemaVersion", "type", "runId", "level", "message" }),
-            "file-done" => (new[] { "schemaVersion", "type", "runId", "inputPath", "outputPath", "status", "measurements", "message" }, new[] { "schemaVersion", "type", "runId", "inputPath", "outputPath", "status", "measurements", "message", "skipReason" }),
+            "file-start" => (new[] { "schemaVersion", "type", "runId", "fileIndex", "total", "inputPath" }, new[] { "schemaVersion", "type", "runId", "fileIndex", "total", "inputPath", "workId", "mode" }),
+            "progress" => (new[] { "schemaVersion", "type", "runId", "percent", "phase", "eta", "inputPath" }, new[] { "schemaVersion", "type", "runId", "percent", "phase", "eta", "inputPath", "workId", "mode", "completed", "total" }),
+            "log" => (new[] { "schemaVersion", "type", "runId", "level", "message" }, new[] { "schemaVersion", "type", "runId", "level", "message", "workId", "mode", "inputPath" }),
+            "file-done" => (new[] { "schemaVersion", "type", "runId", "inputPath", "outputPath", "status", "measurements", "message" }, new[] { "schemaVersion", "type", "runId", "inputPath", "outputPath", "status", "measurements", "message", "skipReason", "workId", "mode" }),
             "run-done" => (new[] { "schemaVersion", "type", "runId", "success", "analyzed", "fail", "skipped", "cancelled", "reportPath", "reportSucceeded" }, new[] { "schemaVersion", "type", "runId", "success", "analyzed", "fail", "skipped", "cancelled", "reportPath", "reportSucceeded", "skipReasonCounts" }),
-            "error" => (new[] { "schemaVersion", "type", "code", "message" }, new[] { "schemaVersion", "type", "runId", "inputPath", "code", "message" }),
+            "error" => (new[] { "schemaVersion", "type", "code", "message" }, new[] { "schemaVersion", "type", "runId", "inputPath", "code", "message", "workId", "mode" }),
             "process-starting" => (new[] { "schemaVersion", "type", "runId", "processToken", "executablePath", "arguments", "parentProcessId", "parentStartedAtUtc" }, new[] { "schemaVersion", "type", "runId", "processToken", "executablePath", "arguments", "parentProcessId", "parentStartedAtUtc" }),
             "process-started" => (new[] { "schemaVersion", "type", "runId", "processToken", "processId", "processStartedAtUtc", "executablePath", "parentProcessId", "parentStartedAtUtc" }, new[] { "schemaVersion", "type", "runId", "processToken", "processId", "processStartedAtUtc", "executablePath", "parentProcessId", "parentStartedAtUtc" }),
             "process-exited" => (new[] { "schemaVersion", "type", "runId", "processToken", "processId", "processStartedAtUtc", "exitCode" }, new[] { "schemaVersion", "type", "runId", "processToken", "processId", "processStartedAtUtc", "exitCode" }),
@@ -725,6 +725,25 @@ public sealed class WorkerSupervisor : IDisposable
             _ => throw new InvalidDataException("RECOVERY_REQUIRED: worker event shape is unknown.")
         };
         ValidateEventShape(message, shape.Item1, shape.Item2);
+        var hasWorkId = message.TryGetProperty("workId", out _);
+        var hasWorkMode = message.TryGetProperty("mode", out var workMode);
+        if (hasWorkId || (hasWorkMode && type is "file-start" or "progress" or "log" or "file-done" or "error"))
+        {
+            RequireEventInt(message, "workId", 1);
+            RequireGuid(message, "runId");
+            RequireEventString(message, "inputPath", nonEmpty: true);
+            if (!hasWorkMode || workMode.ValueKind != JsonValueKind.Null || type is "file-start" or "progress")
+                RequireEventEnum(message, "mode", "audio", "video");
+        }
+        if (type == "progress" && (message.TryGetProperty("completed", out _) || message.TryGetProperty("total", out _)))
+        {
+            RequireEventInt(message, "completed", 0);
+            RequireEventInt(message, "total", message.GetProperty("completed").GetInt32());
+            if (hasWorkId || message.GetProperty("inputPath").ValueKind != JsonValueKind.Null ||
+                message.GetProperty("eta").ValueKind != JsonValueKind.Null)
+                throw new InvalidDataException("RECOVERY_REQUIRED: overall progress cannot include file progress.");
+            RequireEventEnum(message, "phase", "overall");
+        }
 
         if (message.TryGetProperty("runId", out var runIdElement) &&
             (runIdElement.ValueKind != JsonValueKind.String || !Guid.TryParse(runIdElement.GetString(), out var eventRunId) || !Guid.TryParse(_runId, out var expectedRunId) || eventRunId != expectedRunId))

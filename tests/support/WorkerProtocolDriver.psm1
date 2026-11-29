@@ -11,6 +11,7 @@ function Invoke-WorkerProtocolCommand {
         [Parameter(Mandatory)][string]$StorageRoot,
         [Parameter(Mandatory)][Collections.IDictionary]$Command,
         [scriptblock]$OnEvent,
+        [scriptblock]$OnRegistration,
         [int]$TimeoutSeconds = 180
     )
 
@@ -53,20 +54,24 @@ function Invoke-WorkerProtocolCommand {
             $workerEvent = $line | ConvertFrom-Json -AsHashtable
             $events.Add($workerEvent)
             if ($OnEvent) { & $OnEvent $workerEvent $send }
-            switch ($workerEvent.type) {
+            $ack = switch ($workerEvent.type) {
                 'process-started' {
-                    & $send ([ordered]@{
+                    [ordered]@{
                             schemaVersion = 1; id = [guid]::NewGuid().ToString(); cmd = 'process-registration-ack'
                             runId = $workerEvent.runId; processToken = $workerEvent.processToken; processId = $workerEvent.processId
                             processStartedAtUtc = $workerEvent.processStartedAtUtc; accepted = $true; reason = $null
-                        })
+                        }
                 }
                 'temporary-output' {
-                    & $send ([ordered]@{
+                    [ordered]@{
                             schemaVersion = 1; id = [guid]::NewGuid().ToString(); cmd = 'temporary-file-registration-ack'
                             runId = $workerEvent.runId; temporaryPath = $workerEvent.temporaryPath; accepted = $true; reason = $null
-                        })
+                        }
                 }
+            }
+            if ($ack) {
+                if ($OnRegistration) { $null = & $OnRegistration $workerEvent $ack $send }
+                else { & $send $ack }
             }
         }
         try { $process.StandardInput.Close() } catch [IO.IOException] { }

@@ -203,6 +203,37 @@ var guiChecks = session.Dispatch(async () =>
         "Silent input shows its specific skip reason");
     Check(!File.Exists(Path.Combine(state, "opus-output", "silent.opus")), "Silence produces no Opus output");
 
+    var settings = window.GetLogicalDescendants().OfType<Button>().Single(button => Equals(button.Content, "設定"));
+    settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+    var parallelSettings = window.OwnedWindows.Single();
+    var parallelChoice = parallelSettings.GetLogicalDescendants().OfType<ComboBox>().Single();
+    Check(parallelChoice.SelectedItem is 1, "First launch uses one parallel file");
+    parallelChoice.SelectedItem = 2;
+    parallelSettings.Close();
+    var persisted = new SettingsStore(Path.Combine(state, "settings.json"));
+    Check(persisted.Read().Values.MaxParallelFiles == 2, "The GUI saves the choice immediately");
+
+    boxes[0].Text = reliabilityInputs;
+    boxes[1].Text = Path.Combine(state, "parallel-output");
+    var analyze = window.GetLogicalDescendants().OfType<CheckBox>().Single(box => Equals(box.Content, "解析のみ"));
+    analyze.IsChecked = true;
+    await window.ScanAsync();
+    Check(window.FileCount == 2 && window.CanRun, "Parallel analysis has two input rows");
+    await ConfirmRunAsync(window);
+    await WaitAsync(() => window.CurrentStatus == "処理が完了しました。" || window.CurrentStatus.Contains("復旧が必要", StringComparison.Ordinal));
+    Check(window.CurrentStatus == "処理が完了しました。", "Parallel GUI analysis completed");
+    var statuses = window.GetLogicalDescendants().OfType<TextBlock>().Select(text => text.Text).ToArray();
+    Check(statuses.Contains("[1] 音声 analyzed", StringComparer.Ordinal) &&
+        statuses.Contains("[2] 音声 analyzed", StringComparer.Ordinal), "Different work IDs complete their own rows");
+    analyze.IsChecked = false;
+
+    settings.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+    parallelSettings = window.OwnedWindows.Single();
+    parallelChoice = parallelSettings.GetLogicalDescendants().OfType<ComboBox>().Single();
+    Check(parallelChoice.SelectedItem is 2, "The GUI reopens with the selected count");
+    parallelChoice.SelectedItem = 1;
+    parallelSettings.Close();
+
     preset.SelectedIndex = 0;
     format.SelectedItem = format.Items.Single(item => item?.ToString() == "FLAC");
     boxes[1].Text = Path.Combine(state, "output");

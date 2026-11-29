@@ -48,6 +48,7 @@ function Initialize-UiAssemblies {
 
 
 
+Import-Module (Join-Path $PSScriptRoot 'MediaNormalizer.Platform.psm1') -Scope Local -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'MediaNormalizer.UiLogic.psm1') -Force -Scope Local -DisableNameChecking
 
 # ThreadJob 内で実行されるため self-contained。State には ProbeScript として再配布する。
@@ -183,6 +184,8 @@ function Initialize-UiState {
     Add-Member -InputObject $State -NotePropertyName 'Form' -NotePropertyValue $null -Force
     Add-Member -InputObject $State -NotePropertyName 'Controls' -NotePropertyValue @{} -Force
     Add-Member -InputObject $State -NotePropertyName 'Presets' -NotePropertyValue @{} -Force
+    Add-Member -InputObject $State -NotePropertyName 'MaxParallelFiles' -NotePropertyValue (Get-MediaNormalizerDefaultMaxParallelFiles) -Force
+    Add-Member -InputObject $State -NotePropertyName 'WorkProgress' -NotePropertyValue @{} -Force
     Add-Member -InputObject $State -NotePropertyName 'SettingsExtensionFields' -NotePropertyValue ([ordered]@{}) -Force
     Add-Member -InputObject $State -NotePropertyName 'InputSelectionPaths' -NotePropertyValue @() -Force
     Add-Member -InputObject $State -NotePropertyName 'ApplyingInputSelection' -NotePropertyValue $false -Force
@@ -266,22 +269,24 @@ $script:UiNormalizeWorker = {
             [void]$events.Enqueue([pscustomobject]@{ Type = 'Heartbeat'; OperationId = $operationId; At = [DateTime]::UtcNow })
         }
     }.GetNewClosure()
-    $lastChildPid = $null
+    $child = @{ Pid = $null }
+    $maxParallelFiles = if ($dto.PSObject.Properties['MaxParallelFiles']) { [int]$dto.MaxParallelFiles } else { 1 }
     $overallTotal = if ($dto.PSObject.Properties['TotalItems']) { [int]$dto.TotalItems } else { 0 }
     if ($overallTotal -le 0) {
         $overallTotal = [int](@($dto.Stages | ForEach-Object { @($_.TargetFiles).Count } | Measure-Object -Sum).Sum)
     }
+    $coreState.ProgressTotal = $overallTotal
     $progressContext = [pscustomobject]@{ StageOffset = 0; OverallTotal = $overallTotal }
     $progress = {
         param($current, $total)
         $stageCurrent = [math]::Max(0, [int]$current - [int]$progressContext.StageOffset)
         $overallCurrent = [math]::Min([int]$progressContext.OverallTotal,
             [int]$progressContext.StageOffset + $stageCurrent)
-        $childPid = if ($coreState.RunningProcess) { [int]$coreState.RunningProcess.Id } else { $null }
-        if ($childPid -ne $lastChildPid) {
-            if ($lastChildPid) {
+        $childPid = if ($coreState.PSObject.Properties['Processes'] -and $coreState.Processes.ContainsKey(0)) { [int]$coreState.Processes[0].Process.Id } else { $null }
+        if ($childPid -ne $child.Pid) {
+            if ($child.Pid) {
                 [void]$events.Enqueue([pscustomobject]@{
-                        Type = 'ChildExited'; OperationId = $operationId; ChildPid = $lastChildPid
+                        Type = 'ChildExited'; OperationId = $operationId; ChildPid = $child.Pid
                         At = [DateTime]::UtcNow
                     })
             }
@@ -291,16 +296,23 @@ $script:UiNormalizeWorker = {
                         Phase = [string]$coreState.CurrentPhase; At = [DateTime]::UtcNow
                     })
             }
-            $lastChildPid = $childPid
+            $child.Pid = $childPid
         }
         [void]$events.Enqueue([pscustomobject]@{
                 Type = 'Progress'; OperationId = $operationId; Current = $overallCurrent
                 Total = [int]$progressContext.OverallTotal
                 Phase = [string]$coreState.CurrentPhase; PhasePercent = [double]$coreState.PhaseProgressPercent
-                ChildPid = $childPid
+                ChildPid = $childPid; CountsOnly = $maxParallelFiles -eq 2
                 At = [DateTime]::UtcNow
             })
     }.GetNewClosure()
+    $workEvents = {
+        param($workEvent)
+        if ($workEvent.PSObject.Properties['workId'] -and $workEvent.type -in @('file-start', 'progress', 'file-done')) {
+            $events.Enqueue([pscustomobject]@{ Type = 'Work'; OperationId = $operationId; Work = $workEvent })
+        }
+    }.GetNewClosure()
+    $parallelOptions = if ($maxParallelFiles -eq 2) { @{ EventSink = $workEvents; MaxParallelFiles = 2 } } else { @{} }
     $extensions = { @{ Audio = @(Get-AudioInputExtensions); Video = @(Get-VideoInputExtensions) } }
     $stageResults = [Collections.Generic.List[object]]::new()
     function Test-StageReportFailure {
@@ -316,7 +328,7 @@ $script:UiNormalizeWorker = {
             if ($cancellationSource.Token.IsCancellationRequested) { break }
             $stageItemCount = @($stage.TargetFiles).Count
             $progressContext.StageOffset = $stageOffset
-            $stageResult = Invoke-Normalize `
+            $stageResult = Invoke-Normalize @parallelOptions `
                 -State $coreState -Mode ([string]$stage.Mode) `
                 -InputDir ([string]$dto.InputDir) -InputPaths @($dto.InputPaths) `
                 -OutputDir ([string]$dto.OutputDir) -Target ([double]$dto.Target) `
@@ -421,7 +433,28 @@ function Receive-UiOperationEvents {
                 $State.ActiveChildPid = $event.ChildPid
                 $State.LastHeartbeatAt = [datetime]$event.At
                 if ($State.Controls.ContainsKey('PnlProgressBg')) {
-                    Update-Progress -State $State -Current ([int]$event.Current) -Total ([int]$event.Total)
+                    $countsOnly = $event.PSObject.Properties['CountsOnly'] -and $event.CountsOnly
+                    Update-Progress -State $State -Current ([int]$event.Current) -Total ([int]$event.Total) -CountsOnly:$countsOnly
+                }
+            }
+            'Work' {
+                $work = $event.Work
+                $status = switch ($work.type) {
+                    'file-start' { '開始' }
+                    'progress' { '{0} {1:0}%' -f $work.phase, $work.percent }
+                    'file-done' { $work.status }
+                }
+                $modeText = if ($work.mode -eq 'audio') { '音声' } else { '動画' }
+                $State.WorkProgress[$work.workId] = @{
+                    InputPath = $work.inputPath; Text = "[$($work.workId)] $modeText $status"
+                }
+                foreach ($row in $State.Controls.Dgv.Rows) {
+                    if ([string]$row.Cells['FullName'].Value -ceq [string]$work.inputPath) {
+                        $row.Cells['WorkProgress'].Value = (@($State.WorkProgress.GetEnumerator() |
+                                Where-Object { $_.Value.InputPath -ceq $work.inputPath } | Sort-Object Key |
+                                ForEach-Object { $_.Value.Text }) -join ' / ')
+                        break
+                    }
                 }
             }
             'Completed' {
@@ -1177,7 +1210,7 @@ function Register-MainFormEventHandlers {
         $stateRef.TotalDurationSec = [double]$snapshot.SelectedDurationSec
         $stateRef.ProcessedDurationSec = 0.0
         $stateRef.ProcessingStartTime = Get-Date
-        & $updateProgressFn -State $stateRef -Current 0 -Total $stateRef.ProgressTotal
+        & $updateProgressFn -State $stateRef -Current 0 -Total $stateRef.ProgressTotal -CountsOnly:($stateRef.MaxParallelFiles -eq 2)
         $stageList = [Collections.Generic.List[object]]::new()
         if ($snapshot.ExecutionAudioFiles.Count -gt 0) {
             $stageList.Add([pscustomobject]@{
@@ -1203,6 +1236,7 @@ function Register-MainFormEventHandlers {
             CachedFiles = @($stateRef.CachedFiles)
             Stages = $stageList.ToArray()
             DurationMap = @{}
+            MaxParallelFiles = [int]$stateRef.MaxParallelFiles
             SpeedPercentByPath = $speedResult.Values
             AudioOutputFormat = [string]$cc.CmbAudioFormat.SelectedItem
             AnalyzeOnly = [bool]$cc.ChkAnalyzeOnly.Checked
@@ -1214,6 +1248,9 @@ function Register-MainFormEventHandlers {
             TotalItems = [int]$snapshot.ExecutionCount
         }
         foreach ($key in $stateRef.DurationMap.Keys) { $dto.DurationMap[[string]$key] = [double]$stateRef.DurationMap[$key] }
+        $stateRef.WorkProgress.Clear()
+        foreach ($row in $cc.Dgv.Rows) { $row.Cells['WorkProgress'].Value = $null }
+        $cc.Dgv.Columns['WorkProgress'].Visible = $stateRef.MaxParallelFiles -eq 2
         & $startOperationFn -State $stateRef -Dto $dto | Out-Null
     }.GetNewClosure())
 
@@ -1245,7 +1282,7 @@ function Register-MainFormEventHandlers {
         & $saveSettingsFn -InputDir $cc.TxtInput.Text `
             -OutputDir $cc.TxtOutput.Text `
             -LastPreset ([string]$cc.CmbPreset.SelectedItem) `
-            -LastMode $mode `
+            -LastMode $mode -MaxParallelFiles $stateRef.MaxParallelFiles `
             -ExtensionFields $stateRef.SettingsExtensionFields `
             -State $stateRef
 
@@ -1260,7 +1297,7 @@ function Register-MainFormEventHandlers {
 
 
 function Show-AppSettings {
-    param([Parameter(Mandatory)]$Owner)
+    param([Parameter(Mandatory)]$Owner, [Parameter(Mandatory)]$State)
     foreach ($owned in $Owner.OwnedForms) {
         if ($owned.Name -eq 'AppSettings' -and -not $owned.IsDisposed) { $owned.Activate(); return }
     }
@@ -1303,9 +1340,29 @@ function Show-AppSettings {
     $close = New-Object System.Windows.Forms.Button
     $close.Text = '閉じる'
     $close.Add_Click({ $dialog.Close() }.GetNewClosure())
-    $body.Controls.AddRange(@($heading,$display,$copy,$status,$close))
+    $parallelLabel = New-Object System.Windows.Forms.Label
+    $parallelLabel.Text = '同時に処理するファイル数'
+    $parallelLabel.AutoSize = $true
+    $parallel = New-Object System.Windows.Forms.ComboBox
+    $parallel.DropDownStyle = 'DropDownList'
+    $parallel.Items.AddRange(@('1', '2'))
+    $parallel.SelectedIndex = $State.MaxParallelFiles - 1
+    $parallel.Enabled = $State.OperationState -eq 'Idle'
+    $parallel.Add_SelectedIndexChanged({ $State.MaxParallelFiles = $parallel.SelectedIndex + 1 }.GetNewClosure())
+    $body.Controls.AddRange(@($parallelLabel,$parallel,$heading,$display,$copy,$status,$close))
     $dialog.Controls.Add($body)
     $dialog.Show($Owner)
+}
+
+function Add-UiWorkProgressColumn {
+    param($Grid)
+    $colWork = New-Object System.Windows.Forms.DataGridViewTextBoxColumn
+    $colWork.Name = 'WorkProgress'
+    $colWork.HeaderText = '処理状況'
+    $colWork.Width = 190
+    $colWork.ReadOnly = $true
+    $colWork.Visible = $false
+    [void]$Grid.Columns.Add($colWork)
 }
 
 # === New-MainForm ===
@@ -1373,7 +1430,7 @@ function New-MainForm {
     $settingsButton.Location = New-Object System.Drawing.Point(500, $y)
     $settingsButton.AutoSize = $true
     [scriptblock]$showSettingsFn = ${function:Show-AppSettings}
-    $settingsButton.Add_Click({ & $showSettingsFn -Owner $form }.GetNewClosure())
+    $settingsButton.Add_Click({ & $showSettingsFn -Owner $form -State $stateRef }.GetNewClosure())
     $form.Controls.Add($settingsButton)
     $y += 34
 
@@ -1791,6 +1848,7 @@ function New-MainForm {
 
     $form.Controls.Add($dgv)
     $c.Dgv = $dgv
+    Add-UiWorkProgressColumn $dgv
     Register-FileGridSelectionEventHandlers -State $stateRef -DataGridView $dgv
     $form.Add_DpiChanged({
         param($sender, $eventArgs)
@@ -1975,6 +2033,7 @@ function New-MainForm {
     # === Apply persisted settings ===
     # フォーム生成後・ShowDialog 前に settings.json を反映する。
     $loadedSettings = Read-Settings
+    $State.MaxParallelFiles = $(if ($loadedSettings.Values.ContainsKey('MaxParallelFiles')) { $loadedSettings.Values.MaxParallelFiles } else { $State.MaxParallelFiles })
     $State.SettingsExtensionFields = if ($loadedSettings.PSObject.Properties['ExtensionFields']) {
         $loadedSettings.ExtensionFields
     } else {

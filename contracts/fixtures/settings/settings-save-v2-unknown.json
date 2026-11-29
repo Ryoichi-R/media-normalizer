@@ -4,6 +4,7 @@
   "outputDir": "/Users/fixtures/output",
   "lastPreset": "broadcast-custom",
   "lastMode": "video",
+  "maxParallelFiles": 1,
   "extensionState": {
     "selectedTab": "advanced",
     "futureFlags": [

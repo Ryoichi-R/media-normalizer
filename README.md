@@ -158,6 +158,17 @@ GUIの実行ログは`%APPDATA%\media-normalizer\media-normalizer.log`にも保�
 ALACは一般にはM4Aコンテナ（`.m4a`）で利用されます。本アプリは互換性のため
 明示的な`.alac`拡張子も入力候補として受け付けます。
 
+### 同時に処理するファイル数
+
+1.3.0では、macOS・Windowsともに「設定」から同時処理を1件または2件に指定できます。
+既定値は1件で、選択は次回起動時に復元されます。CLIでは実行ごとに
+`-MaxParallelFiles 1` または `-MaxParallelFiles 2` を指定できます。
+
+2件を選ぶと、音声・動画それぞれの段階内で、異なる入力ファイルを最大2本ずつ
+処理します。ログには作業番号が付き、工程の進捗はファイル行に、全体の進捗は
+完了件数で表示されます。動画の再エンコードや速度変更ではCPU、メモリ、一時領域の
+同時使用量が増えるため、負荷や空き容量に応じて1件を選んでください。
+
 ## CLI
 
 フォルダ入力:
@@ -186,6 +197,7 @@ pwsh -File .\media-normalizer.ps1 -Cli `
 - `-InputDir <フォルダ>`（フォルダ入力。`-InputPath`でも指定できます）
 - `-InputPath <ファイルまたはフォルダ>`（複数指定可。`-InputFile`は別名です）
 - `-AudioOutputFormat mp3|m4a|aac|flac|wav|opus|ogg`
+- `-MaxParallelFiles 1|2`（既定は`1`。解析のみでも指定可）
 - `-SpeedPercent 50..200`（整数、既定は`100`。100%が等速です）
 - `-AnalyzeOnly`
 - `-SkipIfNormalized:$false`（既定は有効）

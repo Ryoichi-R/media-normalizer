@@ -1324,7 +1324,11 @@ function New-MediaNormalizerState {
         DurationMap         = @{}
         ReservedOutPaths    = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         CancelRequested     = $false
-        RunningProcess      = $null
+        Processes           = @{}
+        ParallelChannel     = $null
+        ParallelFailure     = $null
+        TerminalInput       = $false
+        NextWorkId          = 0
         FileIndex           = @{}
         HasThreadJob        = $false
         FfprobeAvailable    = $null
@@ -1402,7 +1406,10 @@ function Wait-MediaNormalizerProcessWithProgress {
 
     while (-not $ProcessLike.HasExited) {
         if ($OutputPump) { & $OutputPump }
-        if ($PumpEvents -and (-not $CliMode -or $State.PSObject.Properties['WorkerProtocolContext'])) { & $PumpEvents }
+        if ($PumpEvents -and (-not $CliMode -or $State.PSObject.Properties['WorkerProtocolContext'] -or
+                ($State.PSObject.Properties['TerminalInput'] -and $State.TerminalInput))) {
+            $null = $PumpEvents.Invoke()
+        }
         Start-Sleep -Milliseconds $SleepMilliseconds
         if ($OutputPump) { & $OutputPump }
 
@@ -1587,7 +1594,12 @@ function Register-NormalizationTemporaryOutputIfSupported {
         [scriptblock]$PumpEvents
     )
 
-    if ($State.PSObject.Properties['WorkerProtocolContext'] -and $State.WorkerProtocolContext.EventSink) {
+    if ($State.ParallelChannel) {
+        $null = Invoke-NormalizationParentRequest $State 'Temporary' @{
+            inputPath = [IO.Path]::GetFullPath($InputPath); temporaryPath = [IO.Path]::GetFullPath($TemporaryPath)
+            finalPath = [IO.Path]::GetFullPath($FinalPath); role = $Role
+        }
+    } elseif ($State.PSObject.Properties['WorkerProtocolContext'] -and $State.WorkerProtocolContext.EventSink) {
         Register-MediaNormalizerWorkerTemporaryOutput -Context $State.WorkerProtocolContext -RunId $RunId -InputPath $InputPath `
             -TemporaryPath $TemporaryPath -FinalPath $FinalPath -Role $Role -State $State -PumpEvents $PumpEvents
     }
@@ -1634,6 +1646,7 @@ function Invoke-MediaNormalizerProcess {
     $stdoutTmp = [IO.Path]::GetTempFileName()
     $stderrTmp = [IO.Path]::GetTempFileName()
     $progressTmp = $null
+    $stdinTmp = $null
     $effectiveArguments = $Arguments
     if ($WriteProgressFile) {
         $progressTmp = [IO.Path]::GetTempFileName()
@@ -1653,13 +1666,21 @@ function Invoke-MediaNormalizerProcess {
     $streamState = $null
     $outputPump = $null
     $retainTemporaryLogs = $false
+    $parallel = $State.PSObject.Properties['ParallelChannel'] -and $State.ParallelChannel
     $workerContext = if ($State.PSObject.Properties['WorkerProtocolContext']) { $State.WorkerProtocolContext } else { $null }
     $processToken = [guid]::NewGuid().ToString('D')
     $processStartedAtUtc = $null
     $parentProcess = [Diagnostics.Process]::GetCurrentProcess()
-    $parentStartedAtUtc = [DateTimeOffset]::new($parentProcess.StartTime.ToUniversalTime()).ToString('o')
+    try { $parentStartedAtUtc = [DateTimeOffset]::new($parentProcess.StartTime.ToUniversalTime()).ToString('o') }
+    finally { $parentProcess.Dispose() }
     try {
-        if ($workerContext) {
+        if ($parallel) {
+            $null = Invoke-NormalizationParentRequest $State 'Starting' @{
+                Token = $processToken
+                Fields = @{ processToken = $processToken; executablePath = $FilePath
+                    arguments = @($effectiveArguments); parentProcessId = $PID; parentStartedAtUtc = $parentStartedAtUtc }
+            }
+        } elseif ($workerContext) {
             Send-MediaNormalizerWorkerProcessEvent -Context $workerContext -Type 'process-starting' -Fields @{
                 runId = $workerContext.RunId; processToken = $processToken; executablePath = $FilePath
                 arguments = @($effectiveArguments); parentProcessId = $PID; parentStartedAtUtc = $parentStartedAtUtc
@@ -1667,21 +1688,26 @@ function Invoke-MediaNormalizerProcess {
         }
         if ($useWindowsStartProcess) {
             # WindowsのStart-Process / 引数引用規則は既存経路をそのまま保つ。
-            $proc = Start-Process `
+            $inputRedirect = @{}
+            if ($CliMode) {
+                $stdinTmp = [IO.Path]::GetTempFileName()
+                $inputRedirect.RedirectStandardInput = $stdinTmp
+            }
+            $proc = Start-Process @inputRedirect `
                 -FilePath $FilePath `
                 -ArgumentList (ConvertTo-ProcessArgumentList -Arguments $effectiveArguments) `
                 -NoNewWindow `
                 -PassThru `
                 -RedirectStandardOutput $stdoutTmp `
                 -RedirectStandardError $stderrTmp
-            if ($workerContext) {
+            if ($workerContext -or ($parallel -and $State.ParallelChannel.HostRegistration)) {
                 try { $processStartedAtUtc = Get-MediaNormalizerProcessStartUtc -Process $proc }
-                catch { $workerContext.RecoveryRequired = $true; throw }
+                catch { if ($workerContext) { $workerContext.RecoveryRequired = $true }; throw }
             }
         } else {
             $startInfo = [Diagnostics.ProcessStartInfo]::new()
             $startInfo.FileName = $FilePath
-            if ($workerContext) {
+            if ($workerContext -or ($parallel -and $State.ParallelChannel.HostRegistration)) {
                 # Keep the same PID alive until the host has durably registered it.
                 # Positional arguments avoid shell interpolation of paths and media names.
                 # EOF/rejection never starts the target; exec preserves PID and start time.
@@ -1693,6 +1719,7 @@ function Invoke-MediaNormalizerProcess {
                 $startInfo.ArgumentList.Add($processToken)
                 $startInfo.ArgumentList.Add($FilePath)
             }
+            if ($CliMode) { $startInfo.RedirectStandardInput = $true }
             $startInfo.UseShellExecute = $false
             $startInfo.CreateNoWindow = $true
             $startInfo.RedirectStandardOutput = $true
@@ -1708,9 +1735,12 @@ function Invoke-MediaNormalizerProcess {
             $stdoutWriter.AutoFlush = $true
             $stderrWriter.AutoFlush = $true
             if (-not $proc.Start()) { throw "外部processを開始できませんでした: $FilePath" }
-            if ($workerContext) {
+            if ($CliMode -and -not $workerContext -and -not ($parallel -and $State.ParallelChannel.HostRegistration)) {
+                $proc.StandardInput.Close()
+            }
+            if ($workerContext -or ($parallel -and $State.ParallelChannel.HostRegistration)) {
                 try { $processStartedAtUtc = Get-MediaNormalizerProcessStartUtc -Process $proc }
-                catch { $workerContext.RecoveryRequired = $true; throw }
+                catch { if ($workerContext) { $workerContext.RecoveryRequired = $true }; throw }
             }
             $streamState = [pscustomobject]@{
                 StdoutReader = $proc.StandardOutput
@@ -1747,7 +1777,27 @@ function Invoke-MediaNormalizerProcess {
                 }
             }.GetNewClosure()
         }
-        $State.RunningProcess = $proc
+        if ($parallel) {
+            $null = Invoke-NormalizationParentRequest $State 'Started' @{
+                Token = $processToken; Process = $proc
+                Fields = @{ processToken = $processToken; processId = [int]$proc.Id
+                    processStartedAtUtc = $processStartedAtUtc; executablePath = $FilePath
+                    parentProcessId = $PID; parentStartedAtUtc = $parentStartedAtUtc }
+            }
+            if (Test-MediaNormalizerCancellationRequested -State $State -CancellationToken $CancellationToken) {
+                throw [OperationCanceledException]::new('子プロセス起動中にキャンセルされました。')
+            }
+            if (-not $useWindowsStartProcess -and $State.ParallelChannel.HostRegistration) {
+                $proc.StandardInput.WriteLine($processToken)
+                $proc.StandardInput.Flush()
+                $proc.StandardInput.Close()
+            }
+        } else {
+            if (-not $State.PSObject.Properties['Processes']) {
+                Add-Member -InputObject $State -NotePropertyName Processes -NotePropertyValue @{}
+            }
+            $State.Processes[0] = @{ Process = $proc; Token = $processToken }
+        }
         if ($workerContext) {
             Send-MediaNormalizerWorkerProcessEvent -Context $workerContext -Type 'process-started' -Fields @{
                 runId = $workerContext.RunId; processToken = $processToken; processId = [int]$proc.Id
@@ -1860,6 +1910,12 @@ function Invoke-MediaNormalizerProcess {
             StderrText = $stderrText
         }
     } finally {
+        if ($useWindowsStartProcess -and $parallel -and $proc -and -not $proc.HasExited) {
+            try {
+                & taskkill.exe /T /F /PID $proc.Id 2>&1 | Out-Null
+                if (-not $proc.WaitForExit(5000)) { $retainTemporaryLogs = $true }
+            } catch { $retainTemporaryLogs = $true }
+        }
         if (-not $useWindowsStartProcess -and $proc -and -not $proc.HasExited) {
             try {
                 $stopResult = Stop-MediaNormalizerProcessTree -RootProcessId $proc.Id -GracePeriodSeconds 5
@@ -1869,9 +1925,15 @@ function Invoke-MediaNormalizerProcess {
                 $retainTemporaryLogs = $true
             }
         }
-        if (-not $retainTemporaryLogs) {
-            $State.RunningProcess = $null
+        if ($parallel) {
+            $null = Invoke-NormalizationParentRequest $State 'Exited' @{
+                Token = $processToken; Process = $proc
+                Retained = $retainTemporaryLogs; StartedAt = $processStartedAtUtc
+            }
+        } elseif (-not $retainTemporaryLogs -and $State.PSObject.Properties['Processes']) {
+            $State.Processes.Remove(0)
         }
+        if ($stdinTmp) { Remove-Item -LiteralPath $stdinTmp -Force -ErrorAction SilentlyContinue }
         $State.PhaseEtaSeconds = $null
         $State.CurrentPhase = $null
         $State.PhaseProgressPercent = -1.0
@@ -2543,6 +2605,813 @@ function Get-NormalizationOutputSettings {
     }
 }
 
+function Get-NormalizationOutputRoute {
+    param($File, $Mode, $OutputSettings, $InputDir, $OutputDir, $PreserveHierarchy)
+    # Analysis decides whether the name is needed. Copying and encoding share the same extension.
+    $extension = if ($Mode -eq 'audio') { $OutputSettings.AudioProfile.Extension } else { $File.Extension.ToLowerInvariant() }
+    $inputRoot = if (Test-Path -LiteralPath $InputDir -PathType Container) { $InputDir }
+        elseif (Test-Path -LiteralPath $InputDir -PathType Leaf) { Split-Path -Parent $InputDir }
+        else { Split-Path -Parent $File.FullName }
+    $directory = Resolve-MediaOutputDirectory -InputRoot $inputRoot -InputFilePath $File.FullName `
+        -OutputRoot $OutputDir -PreserveHierarchy:$PreserveHierarchy
+    @{
+        Directory = $directory
+        Extension = $extension
+        BaseName = [IO.Path]::GetFileNameWithoutExtension($File.Name)
+    }
+}
+
+function Reserve-NormalizationOutput {
+    param($State, $Route, $CollisionPolicy, $Logger, $IsDestinationProtected)
+    if (-not (Test-Path -LiteralPath $Route.Directory -PathType Container)) {
+        [void][IO.Directory]::CreateDirectory($Route.Directory)
+    }
+    Resolve-UniqueOutputPath -State $State -Directory $Route.Directory -BaseName $Route.BaseName `
+        -Extension $Route.Extension -Policy $CollisionPolicy -Logger $Logger -IsProtectedInput $IsDestinationProtected
+}
+
+function Complete-NormalizationOutput {
+    param($State, $CancellationToken, $IsDestinationProtected, $Route, $CollisionPolicy, $TemporaryPath, $FinalPath)
+    Assert-NormalizationDestination $State $CancellationToken $IsDestinationProtected $FinalPath
+    $replaceAllowed = $CollisionPolicy -eq 'overwrite' -and
+        [IO.Path]::GetFileName($FinalPath) -ceq ($Route.BaseName + $Route.Extension)
+    Complete-SafeOutput -TemporaryPath $TemporaryPath -FinalPath $FinalPath -NoReplace:(-not $replaceAllowed)
+}
+
+function Invoke-NormalizationFile {
+    param(
+        $State, $f, $Mode, $InputDir, $OutputDir, $Target, $TruePeak, $CollisionPolicy,
+        $OutputSettings, $AudioOutputFormat, $Bitrate, $SampleRate, $RunId, $DefaultSpeedPercent, $SpeedPercentByPath,
+        $AnalyzeOnly, $SkipIfNormalized, $PreserveHierarchy, $planned, $InputInventorySnapshot,
+        $ffnorm, $Logger, $Progress, $PumpEvents, $CliMode, $CancellationToken,
+        $IsDestinationProtected, $Analyzer, $EventSink, $OutputRoute
+    )
+    $configuration = $outputSettings.Configuration
+    & $Logger "[PROCESS] $($f.FullName)"
+    $phaseStorage = 'output'
+    $speedResult = $null
+    $normalizeResult = $null
+    $speedTemp = $null
+    $workingOutPath = $null
+    $record = New-NormalizationReportRecord `
+        -File $f `
+        -Mode $Mode `
+        -AudioOutputFormat $AudioOutputFormat
+    $record.loudnessWarning = $configuration['loudnessWarning']
+
+    try {
+        if ($planned -and (Test-MediaNormalizerCancellationRequested -State $State -CancellationToken $CancellationToken)) {
+            throw [OperationCanceledException]::new('処理前にキャンセルされました。')
+        }
+        $currentSpeedPercent = Get-NormalizationCurrentSpeedPercent `
+            -File $f `
+            -DefaultSpeedPercent $defaultSpeedPercent `
+            -SpeedPercentByPath $SpeedPercentByPath
+        & $Logger "  [INFO ] 再生速度: $currentSpeedPercent%"
+
+        $currentDur = Get-NormalizationCurrentDuration -State $State -File $f
+
+        $inputInventory = $null
+        if ($planned) {
+            $inputInventory = $InputInventorySnapshot
+            $currentInput = Get-MediaInputFileInfo -Path $f.FullName
+            if (-not $currentInput -or $currentInput.FullName -cne $inputInventory.ResolvedPath -or
+                $currentInput.Length -ne $inputInventory.Length -or $currentInput.LastWriteTimeUtc.Ticks -ne $inputInventory.LastWriteTicks) {
+                throw '入力が変更されました。再スキャンしてください。'
+            }
+            if ($AnalyzeOnly) { $record.outputFormat = $null }
+        }
+        if ($Mode -eq 'video' -and $currentSpeedPercent -ne 100) {
+            if (-not $inputInventory) {
+                $inputInventory = Get-MediaInventory -FilePath $f.FullName `
+                    -State $State -Logger $Logger -Progress $Progress -PumpEvents $PumpEvents -CliMode:$CliMode `
+                    -CancellationToken $CancellationToken
+            }
+            $speedSafety = Test-VideoSpeedChangeSafety -Inventory $inputInventory
+            if (-not $speedSafety.IsSafe) {
+                throw (
+                    'HDR・10bit以上または広色域の映像は、色情報を保持できないため速度変更できません。' +
+                    ' 速度100%で処理するか、対応する外部映像処理を使用してください。 ' +
+                    ($speedSafety.Reasons -join '; '))
+            }
+            if ($inputInventory.StreamCounts.subtitle -gt 0 -or
+                $inputInventory.ChapterCount -gt 0) {
+                throw (
+                    '字幕またはチャプターを含む動画は、時刻情報を正確に保持するため ' +
+                    '再生速度100%で処理してください。')
+            }
+        }
+
+        $beforeAnalysis = if ($Analyzer) {
+            & $Analyzer $f.FullName $Target $TruePeak
+        } else {
+            Get-MediaLoudnessAnalysis -FilePath $f.FullName -Target $Target -TruePeak $TruePeak `
+                -State $State -Logger $Logger -Progress $Progress -PumpEvents $PumpEvents -CliMode:$CliMode `
+                -CancellationToken $CancellationToken `
+                -CurrentFileDurationSec $currentDur -PhaseLabel '解析中' -PreloadedInventory $inputInventory
+        }
+        $record.before = $beforeAnalysis
+        $measurements = Write-NormalizationMeasurements -Analysis $beforeAnalysis -Logger $Logger
+
+        if ($AnalyzeOnly) {
+            $record.action = 'analyzed'
+            & $Logger "[ANALYZED] $($f.Name)"
+        } elseif ($measurements.Total -gt 0 -and $measurements.Silent -eq $measurements.Total) {
+            $record.action = 'skipped'
+            $record.skipReason = 'silent'
+            $record.reason = '無音のため正規化対象外。指定した形式・速度変換も未実施。'
+            & $Logger "[SKIP  ] $($f.Name) — $($record.reason)"
+        } elseif ($measurements.Unmeasurable -gt 0) {
+            throw '測定不能の音声トラックがあるため、目標適合を確認できません。'
+        } elseif ($measurements.Silent -gt 0) {
+            throw '無音トラックと有音トラックが混在するため未対応です。'
+        } else {
+            Set-NormalizationSampleRateRecord $record $outputSettings $Logger
+            $route = if ($OutputRoute) { $OutputRoute } else {
+                Get-NormalizationOutputRoute $f $Mode $outputSettings $InputDir $OutputDir $PreserveHierarchy
+            }
+            $outExt = $route.Extension
+            if ($State.ParallelChannel) {
+                $expectedOutPath = Invoke-NormalizationParentRequest $State 'Reserve'
+            } else {
+                $expectedOutPath = Reserve-NormalizationOutput $State $route $CollisionPolicy $Logger $isDestinationProtected
+            }
+
+            if (-not $expectedOutPath) {
+                $record.action = 'skipped'
+                $record.reason = '既存出力ファイルとの衝突 (policy=skip)'
+                $record.skipReason = 'collision'
+                & $Logger "  [SKIP  ] $($record.reason)"
+            } else {
+                $workingOutPath = New-SafeOutputPath -FinalPath $expectedOutPath -RunId $RunId
+                Register-NormalizationTemporaryOutputIfSupported $State $RunId $f.FullName $workingOutPath $expectedOutPath primary $PumpEvents
+                if (-not $inputInventory) {
+                    $inputInventory = Get-MediaInventory -FilePath $f.FullName `
+                        -State $State -Logger $Logger -Progress $Progress -PumpEvents $PumpEvents -CliMode:$CliMode `
+                        -CancellationToken $CancellationToken
+                }
+                if ($Mode -eq 'audio' -and
+                    $inputInventory.StreamCounts.audio -gt 1) {
+                    & $Logger (
+                        "  [WARN ] 入力に $($inputInventory.StreamCounts.audio) 個の音声トラックがあります。" +
+                        "$($AudioOutputFormat.ToUpperInvariant()) 出力では形式やエンコーダーの制約により " +
+                        'トラックが減る場合があります。処理後の検証結果をレポートへ記録します。')
+                }
+                $needResult = Test-NormalizationNeeded `
+                    -Analysis $beforeAnalysis `
+                    -Target $Target `
+                    -TruePeak $TruePeak `
+                    -Tolerance $outputSettings.CopyTolerance
+                $sameFormat = [string]::Equals(
+                    $f.Extension,
+                    $outExt,
+                    [StringComparison]::OrdinalIgnoreCase)
+                $sameFormat = $sameFormat -and (Test-MediaNormalizerContainer $inputInventory $outExt.TrimStart('.')) -and
+                    ($Mode -eq 'video' -or $inputInventory.RealVideoCount -eq 0)
+                $inputRateMatches = @($inputInventory.StreamTags | Where-Object {
+                    $_.Type -eq 'audio' -and [string]$_.SampleRate -ne [string]$outputSettings.EffectiveSampleRate
+                }).Count -eq 0
+                $canCopyWithoutEncoding = (
+                    $SkipIfNormalized -and
+                    -not $needResult.Needed -and
+                    $sameFormat -and $inputRateMatches -and
+                    $currentSpeedPercent -eq 100)
+
+                if ($canCopyWithoutEncoding) {
+                    Copy-Item -LiteralPath $f.FullName -Destination $workingOutPath -ErrorAction Stop
+                    $record.action = 'skipped'
+                    $record.skipReason = 'already-compliant'
+                    $record.reason = "目標値との差が $($outputSettings.CopyTolerance) LU 以内で、True Peak・形式・サンプルレートが適合"
+                    & $Logger "  [SKIP  ] 正規化不要: $($record.reason)"
+                } else {
+                    $sourcePath = $f.FullName
+                    $intermediateProfile = $null
+
+                    if ($currentSpeedPercent -ne 100) {
+                        $intermediateProfile = Get-SpeedIntermediateProfile `
+                            -Mode $Mode `
+                            -InputExtension $f.Extension `
+                            -Inventory $inputInventory
+                        $record.speedIntermediateProfile = $intermediateProfile
+                        & $Logger (
+                            "  [INFO ] 中間形式: $($intermediateProfile.ProfileId) " +
+                            "($($intermediateProfile.Codec)$($intermediateProfile.ContainerExtension)) " +
+                            "- $($intermediateProfile.SelectionReason)")
+                        if ($intermediateProfile.AncillaryFallback -eq 'DropWithWarning') {
+                            & $Logger (
+                                '  [WARN ] 速度変更のため timecode / attachment 等の data ストリームを除外しました。' +
+                                ' 再生速度100%であれば保持できます。')
+                        }
+                        $phaseStorage = 'speed'
+                        $speedTempExt = $intermediateProfile.ContainerExtension
+                        $speedTemp = Join-Path ([IO.Path]::GetTempPath()) (
+                            "media-normalizer-$RunId-speed-$([guid]::NewGuid().ToString('N'))$speedTempExt")
+                        Register-NormalizationTemporaryOutputIfSupported $State $RunId $f.FullName $speedTemp $expectedOutPath speed $PumpEvents
+                        $speedArgs = New-FfmpegSpeedArguments `
+                            -Mode $Mode `
+                            -InputPath $f.FullName `
+                            -OutputPath $speedTemp `
+                            -SpeedPercent $currentSpeedPercent `
+                            -IntermediateProfile $intermediateProfile `
+                            -Inventory $inputInventory
+                        & $Logger "  [CMD] ffmpeg $(ConvertTo-DisplayCommandArguments -Arguments $speedArgs)"
+                        $speedResult = Invoke-MediaNormalizerProcess `
+                            -FilePath (Resolve-MediaNormalizerExecutable -Name FFmpeg) `
+                            -Arguments $speedArgs `
+                            -State $State `
+                            -PhaseLabel '速度変更中' `
+                            -Logger $Logger `
+                            -Progress $Progress `
+                            -PumpEvents $PumpEvents `
+                            -CliMode:$CliMode `
+                            -CancellationToken $CancellationToken `
+                            -CurrentFileDurationSec $currentDur `
+                            -LongRunningMessage '速度変更前処理が長時間実行中です。' `
+                            -TrackElapsedForEta $true `
+                            -TrackPhaseProgress $true `
+                            -ProgressSpeedFactor ([double]$currentSpeedPercent / 100.0) `
+                            -ProgressScale 0.5 `
+                            -WriteProgressFile
+                        if ($speedResult.ExitCode -ne 0 -or
+                            -not (Test-Path -LiteralPath $speedTemp -PathType Leaf)) {
+                            throw "速度変更に失敗しました (exit=$($speedResult.ExitCode)): $($speedResult.StderrText)"
+                        }
+                        $sourcePath = $speedTemp
+                    }
+
+                    $record.encoderTruePeakDbtp = $outputSettings.EncoderPeakLimit
+                    if ($outputSettings.EncoderPeakLimit -lt $TruePeak) {
+                        $record.encoderTruePeakMarginDb = $TruePeak - $outputSettings.EncoderPeakLimit
+                        $record.encoderTruePeakReason = '非可逆エンコード後の True Peak 超過を抑えるため。'
+                    }
+                    $ffArgs = New-FfmpegNormalizeArguments `
+                        -Mode $Mode `
+                        -InputPath $sourcePath `
+                        -OutputPath $workingOutPath `
+                        -Target $Target `
+                        -TruePeak $outputSettings.EncoderPeakLimit `
+                        -Bitrate $Bitrate `
+                        -SampleRate $SampleRate `
+                        -AudioOutputFormat $AudioOutputFormat
+                    $allArgs = @($ffnorm.Args) + $ffArgs
+                    & $Logger "  [CMD] $($ffnorm.Cmd) $(ConvertTo-DisplayCommandArguments -Arguments $allArgs)"
+                    $phaseStorage = 'output'
+                    $normalizeResult = Invoke-MediaNormalizerProcess `
+                        -FilePath $ffnorm.Cmd `
+                        -Arguments $allArgs `
+                        -State $State `
+                        -PhaseLabel '正規化中' `
+                        -Logger $Logger `
+                        -Progress $Progress `
+                        -PumpEvents $PumpEvents `
+                        -CliMode:$CliMode `
+                        -CancellationToken $CancellationToken `
+                        -CurrentFileDurationSec $currentDur `
+                        -LongRunningMessage '正規化処理が長時間実行中です。' `
+                        -TrackElapsedForEta $true `
+                        -TrackPhaseProgress $true `
+                        -ProgressSpeedFactor ([double]$currentSpeedPercent / 100.0)
+                    $exitCode = $normalizeResult.ExitCode
+                    Write-NormalizationProcessOutput -Result $normalizeResult -Logger $Logger
+                    if ($exitCode -ne 0 -or
+                        -not (Test-Path -LiteralPath $workingOutPath -PathType Leaf)) {
+                        throw "正規化に失敗しました (exit=$exitCode)"
+                    }
+                    $record.action = 'normalized'
+                }
+
+                if ($Mode -eq 'video' -and $record.action -eq 'normalized') {
+                    Restore-MediaNormalizerTrackCreationTimes -InputPath $f.FullName -OutputPath $workingOutPath
+                }
+                $outputInventory = Get-MediaInventory -FilePath $workingOutPath `
+                    -State $State -Logger $Logger -Progress $Progress -PumpEvents $PumpEvents -CliMode:$CliMode `
+                    -CancellationToken $CancellationToken
+                $validationOptions = @{
+                    Record = $record; InputInventory = $inputInventory; OutputInventory = $outputInventory
+                    Mode = $Mode; OutExt = $outExt; EffectiveSampleRate = $outputSettings.EffectiveSampleRate
+                    AllowAncillaryStreamDrop = $Mode -eq 'video' -and $currentSpeedPercent -ne 100
+                    Analyzer = $Analyzer; WorkingOutPath = $workingOutPath; Target = $Target; TruePeak = $TruePeak
+                    State = $State; Logger = $Logger; Progress = $Progress; PumpEvents = $PumpEvents
+                    CliMode = $CliMode; CancellationToken = $CancellationToken; CurrentDur = $currentDur
+                }
+                Assert-NormalizationOutput @validationOptions
+                if ($State.ParallelChannel) {
+                    $null = Invoke-NormalizationParentRequest $State 'Commit' @{ TemporaryPath = $workingOutPath; FinalPath = $expectedOutPath }
+                } else {
+                    Complete-NormalizationOutput $State $CancellationToken $isDestinationProtected $route $CollisionPolicy $workingOutPath $expectedOutPath
+                }
+                $workingOutPath = $null
+                $record.outputPath = $expectedOutPath
+
+                if ($record.action -eq 'skipped') {
+                    & $Logger "[SKIP OK] $($f.Name) → $expectedOutPath"
+                } else {
+                    & $Logger "[  OK  ] $($f.Name) → $expectedOutPath"
+                }
+            }
+        }
+    } catch {
+        $record.error = $_.Exception.Message
+        $failureText = if ($phaseStorage -eq 'speed' -and $speedResult) { $speedResult.StderrText }
+            elseif ($phaseStorage -eq 'output' -and $normalizeResult) { $normalizeResult.StderrText }
+        $failureText = "$($record.error) $failureText"
+        if ($failureText -match '(?i)No space left on device|disk full|not enough space|ENOSPC|Errno 28|0x80070070|ディスク.*空き') {
+            $volume = if ($phaseStorage -eq 'speed') { 'システム一時フォルダー' } else { '出力先' }
+            $phaseName = if ($phaseStorage -eq 'speed') { '速度変換' } else { '出力の作成・確定' }
+            & $Logger "[ERROR] $phaseName 工程の容量不足 ($volume)。設定を同時1件に変更するか、CLIで -MaxParallelFiles 1 を指定してください。"
+        }
+        $record.skipReason = $null
+        if ($record.error.StartsWith('[RECOVERY_REQUIRED]') -and $State.ParallelChannel) {
+            $null = Invoke-NormalizationParentRequest $State 'Recovery' @{ Message = $record.error }
+        }
+        if (Test-MediaNormalizerCancellationRequested -State $State -CancellationToken $CancellationToken) {
+            $record.action = 'cancelled'
+            & $Logger "[CANCEL] $($f.Name) -- 実行中にキャンセルされました"
+        } else {
+            $record.action = 'failed'
+            & $Logger "[FAIL  ] $($f.Name) -- $($_.Exception.Message)"
+            if ($EventSink) { Send-MediaNormalizerFileErrorEvent -EventSink $EventSink -RunId $RunId -InputPath $f.FullName -Message $_.Exception.Message }
+        }
+    } finally {
+        foreach ($temporaryPath in @($speedTemp, $workingOutPath)) {
+            if ($temporaryPath -and
+                -not (Remove-MediaNormalizerTemporaryFile -LiteralPath $temporaryPath)) {
+                & $Logger "  [WARN ] 一時ファイルを削除できませんでした: $temporaryPath"
+            }
+        }
+        $record.completedAt = (Get-Date).ToString('o')
+    }
+    return [pscustomobject]$record
+}
+
+function Invoke-NormalizationParentRequest {
+    param($State, [string]$Kind, [hashtable]$Data = @{})
+    $channel = $State.ParallelChannel
+    $signal = [Threading.ManualResetEventSlim]::new($false)
+    $request = @{ Kind = $Kind; Data = $Data; WorkId = $channel.WorkId; Signal = $signal; Error = $null; Result = $null }
+    try {
+        $channel.Requests.Enqueue($request)
+        $signal.Wait()
+        [Threading.Monitor]::Enter($request)
+        [Threading.Monitor]::Exit($request)
+        if ($request.Error) { throw $request.Error }
+        return $request.Result
+    } finally {
+        $signal.Dispose()
+    }
+}
+
+function Invoke-NormalizationSlot {
+    param($Job, $Options, $Channel, [Threading.CancellationToken]$CancellationToken)
+    $state = New-MediaNormalizerState
+    $state.ParallelChannel = $Channel
+    $file = [IO.FileInfo]::new($Job.Path)
+    $state.DurationMap[$Job.Path] = $Job.Duration
+    $logger = {
+        param($message)
+        $Channel.Display.Enqueue(@{ Kind = 'Log'; WorkId = $Channel.WorkId; Message = [string]$message })
+    }.GetNewClosure()
+    $progress = {
+        param($current, $total)
+        if ($state.CurrentPhase) {
+            $Channel.Display.Enqueue(@{ Kind = 'Progress'; WorkId = $Channel.WorkId
+                Phase = $state.CurrentPhase; Percent = [math]::Max(0.0, [double]$state.PhaseProgressPercent) })
+        }
+    }.GetNewClosure()
+    # Each slot polls the shared cancellation token. The parent alone reads control input.
+    Invoke-NormalizationFile @Options -State $state -f $file -InputInventorySnapshot $Job.Inventory `
+        -OutputRoute $Job.Route -Logger $logger -Progress $progress -PumpEvents {} -CancellationToken $CancellationToken
+}
+
+function Send-NormalizationParallelDisplay {
+    param($Message, $Job, $Options, $Logger, $EventSink)
+    $fields = @{ runId = $Options.RunId; workId = $Job.Id; mode = $Options.Mode; inputPath = $Job.Path }
+    if ($Message.Kind -eq 'Log') {
+        $text = "[$($Job.Id)] $($Message.Message)"
+        if ($Logger) { $null = $Logger.Invoke($text) }
+        if ($EventSink) {
+            $fields.level = if ($text -match '\[ERROR\]|\[FAIL\s*\]') { 'error' }
+                elseif ($text -match '\[WARN\s*\]') { 'warning' }
+                elseif ($text -match '\[DEBUG\]') { 'debug' } else { 'info' }
+            $fields.message = $text
+            Send-MediaNormalizerStructuredEvent $EventSink 'log' $fields
+        }
+    } elseif ($EventSink) {
+        $fields.phase = $Message.Phase
+        $fields.percent = [math]::Max(0.0, [math]::Min(100.0, $Message.Percent))
+        $fields.eta = $null
+        Send-MediaNormalizerStructuredEvent $EventSink 'progress' $fields
+    }
+}
+
+function Write-NormalizationParallelFileDone {
+    param($EventSink, $Options, $Job, $Record)
+    if (-not $EventSink) { return }
+    $fields = @{ runId = $Options.RunId; workId = $Job.Id; mode = $Options.Mode; inputPath = $Job.Path }
+    if ($Record.action -eq 'failed') {
+        Send-MediaNormalizerStructuredEvent $EventSink 'error' ($fields + @{ code = 'FILE_PROCESSING_FAILED'; message = $Record.error })
+    }
+    Send-MediaNormalizerStructuredEvent $EventSink 'file-done' ($fields + @{
+        outputPath = $Record.outputPath; status = $Record.action; measurements = @{ before = $Record.before; after = $Record.after }
+        skipReason = $Record.skipReason; message = if ($Record.error) { $Record.error } else { $Record.reason }
+    })
+}
+
+function Send-NormalizationParallelOverallProgress {
+    param($EventSink, $Progress, $Options, $State)
+    if ($Progress) { $null = $Progress.Invoke($State.ProgressCurrent, $State.ProgressTotal) }
+    if ($EventSink) {
+        $percent = if ($State.ProgressTotal -gt 0) { 100.0 * $State.ProgressCurrent / $State.ProgressTotal } else { 0.0 }
+        Send-MediaNormalizerStructuredEvent $EventSink 'progress' @{
+            runId = $Options.RunId; inputPath = $null; eta = $null; phase = 'overall'
+            percent = [math]::Min(100.0, $percent); completed = $State.ProgressCurrent; total = $State.ProgressTotal
+        }
+    }
+}
+
+function Complete-NormalizationRequest {
+    param($Request, $Value, $ErrorRecord)
+    $Request.Result = $Value
+    if ($ErrorRecord) { $Request.Error = $ErrorRecord }
+    # Set and Dispose must not race; the requester takes the same lock after Wait.
+    [Threading.Monitor]::Enter($Request)
+    try { $Request.Signal.Set() } finally { [Threading.Monitor]::Exit($Request) }
+}
+
+function Test-NormalizationReservationReady {
+    param($Job)
+    if (-not $Job.Previous) { return $true }
+    # Directory aliases can share on-disk names without sharing the original reservation strings.
+    if ($Job.Group.HasAlias) { return $null -ne $Job.Previous.Record }
+    return $Job.Previous.ReservationResolved
+}
+
+function Receive-NormalizationSlotRequest {
+    param($Control, $Request, $Job, $State, $Options, $IsDestinationProtected, $WorkerContext)
+    $data = $Request.Data
+    $value = $null
+    $errorRecord = $null
+    try {
+        if ($Control.Stop.IsCancellationRequested -and $Request.Kind -in @('Starting', 'Reserve', 'Temporary', 'Commit')) {
+            throw [OperationCanceledException]::new('ジョブの停止を受け付けました。')
+        }
+        switch ($Request.Kind) {
+            'Starting' {
+                if ($State.Processes.ContainsKey($Job.Id)) { throw '[RECOVERY_REQUIRED] 起動中の子プロセスが重複しました。' }
+                $State.Processes[$Job.Id] = @{ Token = $data.Token; Process = $null; AwaitingAck = $false }
+                if ($WorkerContext) {
+                    Send-MediaNormalizerWorkerProcessEvent $WorkerContext 'process-starting' ($data.Fields + @{ runId = $Options.RunId })
+                }
+            }
+            'Started' {
+                $entry = $State.Processes[$Job.Id]
+                if (-not $entry -or $entry.Token -ne $data.Token) { throw '[RECOVERY_REQUIRED] 起動を許可した作業とPIDの通知が一致しません。' }
+                $entry.Process = $data.Process
+                if ($WorkerContext) {
+                    $entry.AwaitingAck = $true
+                    Send-MediaNormalizerWorkerProcessEvent $WorkerContext 'process-started' ($data.Fields + @{ runId = $Options.RunId })
+                    if (-not $Control.Stop.IsCancellationRequested) {
+                        $Control.Acks.Add(@{ Request = $Request; Deadline = [DateTime]::UtcNow.AddSeconds($WorkerContext.AckTimeoutSeconds) })
+                        return
+                    }
+                }
+            }
+            'Exited' {
+                if ($data.Retained) {
+                    $Control.Failure = '[RECOVERY_REQUIRED] 外部プロセスまたはその出力の回収を確認できません。'
+                    $Control.Stop.Cancel()
+                } elseif ($WorkerContext -and $data.Process -and $data.StartedAt -and $data.Process.HasExited) {
+                    # Cancellation can release a slot before its host ACK arrives.
+                    $entry = $State.Processes[$Job.Id]
+                    if ($entry -and $entry.AwaitingAck -and $WorkerContext.ExpectedProcesses.ContainsKey($data.Token) -and
+                        -not $WorkerContext.PendingProcessAcks.ContainsKey($data.Token)) {
+                        $WorkerContext.RetiredProcessAcks[$data.Token] = $WorkerContext.ExpectedProcesses[$data.Token]
+                    }
+                    Send-MediaNormalizerWorkerProcessEvent $WorkerContext 'process-exited' @{
+                        runId = $Options.RunId; processToken = $data.Token; processId = [int]$data.Process.Id
+                        processStartedAtUtc = $data.StartedAt; exitCode = [int]$data.Process.ExitCode
+                    }
+                    $WorkerContext.PendingProcessAcks.Remove($data.Token)
+                } elseif ($WorkerContext -and $State.Processes.ContainsKey($Job.Id) -and $State.Processes[$Job.Id].Token -eq $data.Token) {
+                    # The host saw process-starting but could not confirm ownership of a PID.
+                    $Control.Failure = '[RECOVERY_REQUIRED] 子プロセスの起動結果を確認できません。'
+                    $Control.Stop.Cancel()
+                }
+                if (-not $data.Retained -and $State.Processes.ContainsKey($Job.Id) -and $State.Processes[$Job.Id].Token -eq $data.Token) {
+                    $State.Processes.Remove($Job.Id)
+                }
+            }
+            'Reserve' {
+                if (-not (Test-NormalizationReservationReady $Job)) {
+                    $Control.Reservations.Add($Request)
+                    return
+                }
+                try {
+                    if ($Job.RouteError) { throw $Job.RouteError }
+                    $reservationLogger = {
+                        param($text)
+                        $Control.Display.Enqueue(@{ Kind = 'Log'; WorkId = $Job.Id; Message = [string]$text })
+                    }
+                    $value = Reserve-NormalizationOutput $State $Job.Route $Options.CollisionPolicy $reservationLogger $IsDestinationProtected
+                    $Job.FinalPath = $value
+                } finally {
+                    $Job.ReservationResolved = $true
+                }
+            }
+            'Temporary' {
+                $Job.TemporaryPaths.Add($data.temporaryPath)
+                if ($WorkerContext) {
+                    if ($WorkerContext.ExpectedTemporaryPaths.ContainsKey($data.temporaryPath)) {
+                        throw '[RECOVERY_REQUIRED] 一時ファイルの登録パスが重複しました。'
+                    }
+                    $WorkerContext.ExpectedTemporaryPaths[$data.temporaryPath] = $true
+                    Send-MediaNormalizerWorkerProcessEvent $WorkerContext 'temporary-output' ($data + @{ runId = $Options.RunId })
+                    $Control.Acks.Add(@{ Request = $Request; Deadline = [DateTime]::UtcNow.AddSeconds($WorkerContext.AckTimeoutSeconds) })
+                    return
+                }
+            }
+            'Commit' {
+                if ($data.FinalPath -cne $Job.FinalPath -or -not $Job.TemporaryPaths.Contains($data.TemporaryPath)) {
+                    throw '[RECOVERY_REQUIRED] 作業で登録した一時出力と確定先が一致しません。'
+                }
+                Complete-NormalizationOutput $State $Control.Stop.Token $IsDestinationProtected $Job.Route `
+                    $Options.CollisionPolicy $data.TemporaryPath $data.FinalPath
+            }
+            'Recovery' {
+                $Control.Failure = $data.Message
+                $Control.Stop.Cancel()
+            }
+            default { throw "不明な並列処理要求: $($Request.Kind)" }
+        }
+    } catch {
+        $errorRecord = $_
+        if ($Request.Kind -eq 'Exited') {
+            $Control.Failure = $_.Exception.Message
+            $Control.Stop.Cancel()
+            if (-not $data.Retained) { $State.Processes.Remove($Job.Id) }
+            $errorRecord = $null
+        } elseif ($_.Exception.Message.StartsWith('[RECOVERY_REQUIRED]')) {
+            $Control.Failure = $_.Exception.Message
+            $Control.Stop.Cancel()
+        }
+    }
+    Complete-NormalizationRequest $Request $value $errorRecord
+}
+
+function Receive-NormalizationRegistrationAcks {
+    param($Control, $WorkerContext, $State)
+    if (-not $WorkerContext) { return }
+    for ($i = $Control.Acks.Count - 1; $i -ge 0; $i--) {
+        $pending = $Control.Acks[$i]
+        $request = $pending.Request
+        $data = $request.Data
+        $processAck = $request.Kind -eq 'Started'
+        $table = if ($processAck) { $WorkerContext.PendingProcessAcks } else { $WorkerContext.PendingTemporaryAcks }
+        $key = if ($processAck) { $data.Token } else { $data.temporaryPath }
+        $errorRecord = $null
+        if ($table.ContainsKey($key)) {
+            $ack = $table[$key]
+            $table.Remove($key)
+            if ($processAck) { $State.Processes[$request.WorkId].AwaitingAck = $false }
+            else { $WorkerContext.ExpectedTemporaryPaths.Remove($key) }
+            if (-not $ack.accepted -or ($processAck -and (
+                        $ack.processId -ne $data.Fields.processId -or
+                        [DateTimeOffset]::Parse($ack.processStartedAtUtc).UtcTicks -ne
+                        [DateTimeOffset]::Parse($data.Fields.processStartedAtUtc).UtcTicks))) {
+                $errorRecord = "[RECOVERY_REQUIRED] 子プロセスまたは一時ファイルの登録が拒否されました: $key"
+            }
+        } elseif ($Control.Stop.IsCancellationRequested) {
+            if (-not $processAck) { $WorkerContext.ExpectedTemporaryPaths[$key] = 'retired' }
+            $errorRecord = [OperationCanceledException]::new('登録待ちの作業をキャンセルしました。')
+        } elseif ([DateTime]::UtcNow -ge $pending.Deadline) {
+            $errorRecord = "[RECOVERY_REQUIRED] 子プロセスまたは一時ファイルの登録ACKがタイムアウトしました: $key"
+        } else { continue }
+
+        if ($errorRecord -is [string]) {
+            $WorkerContext.RecoveryRequired = $true
+            $Control.Failure = $errorRecord
+            $Control.Stop.Cancel()
+        }
+        $Control.Acks.RemoveAt($i)
+        Complete-NormalizationRequest $request $null $errorRecord
+    }
+}
+
+function Invoke-NormalizationParallelStage {
+    param($State, $Files, $Options, $InputInventories, $IsDestinationProtected,
+        $Logger, $Progress, $PumpEvents, $EventSink, [Threading.CancellationToken]$CancellationToken)
+    $workerContext = if ($State.PSObject.Properties['WorkerProtocolContext']) { $State.WorkerProtocolContext }
+    $control = @{
+        Stop = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($CancellationToken, [Threading.CancellationToken]::None)
+        Failure = $null; Reservations = [Collections.Generic.List[object]]::new(); Acks = [Collections.Generic.List[object]]::new()
+    }
+    $requests = [Collections.Concurrent.ConcurrentQueue[object]]::new()
+    $display = [Collections.Concurrent.ConcurrentQueue[object]]::new()
+    $control.Display = $display
+    $groups = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $directories = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+    $canProveDirectoryGroups = $true
+    $jobs = @(foreach ($file in $Files) {
+        $State.NextWorkId++
+        $job = @{
+            Id = $State.NextWorkId; Path = $file.FullName; Duration = Get-NormalizationCurrentDuration -State $State -File $file
+            Route = $null; RouteError = $null; Inventory = if ($InputInventories) { $InputInventories[$file.FullName] }
+            Previous = $null; Group = $null; ReservationResolved = $false; FinalPath = $null; Record = $null
+            TemporaryPaths = [Collections.Generic.List[string]]::new()
+        }
+        if (-not $Options.AnalyzeOnly) {
+            try {
+                $job.Route = Get-NormalizationOutputRoute $file $Options.Mode $Options.OutputSettings $Options.InputDir $Options.OutputDir $Options.PreserveHierarchy
+                $rootName = $job.Route.BaseName -replace '(?: \([0-9]+\))+$', ''
+                $directory = $job.Route.Directory
+                if (-not $directories.ContainsKey($directory)) {
+                    try { $directories[$directory] = Resolve-MediaNormalizerDirectoryPath $directory }
+                    catch { $canProveDirectoryGroups = $false; $directories[$directory] = $directory }
+                }
+                $key = [IO.Path]::Combine($directories[$directory], $rootName + $job.Route.Extension)
+                if (-not $groups.ContainsKey($key)) {
+                    $groups[$key] = @{ Directory = $directory; Latest = $null; HasAlias = $false }
+                }
+                $job.Group = $groups[$key]
+                $job.Previous = $job.Group.Latest
+                if ($job.Group.Directory -ine $directory) { $job.Group.HasAlias = $true }
+                $job.Group.Latest = $job
+            } catch { $job.RouteError = $_ }
+        }
+        $job
+    })
+    if (-not $Options.Planned) { $State.ProgressTotal = [math]::Max($State.ProgressTotal, $State.ProgressCurrent + $jobs.Count) }
+
+    $startup = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    $startup.ImportPSModule([string[]]@(
+        (Join-Path $PSScriptRoot 'MediaNormalizer.Probe.psm1'),
+        (Join-Path $PSScriptRoot 'MediaNormalizer.Progress.psm1'),
+        $MyInvocation.MyCommand.Module.Path))
+    $slotCount = if ($canProveDirectoryGroups) { [Math]::Min(2, $jobs.Count) } else { 1 }
+    $pool = [RunspaceFactory]::CreateRunspacePool(1, $slotCount, $startup, $Host)
+    $pool.ThreadOptions = 'ReuseThread'
+    $entryPoint = {
+        param($Job, $Options, $Channel, $Token, $Location)
+        $ErrorActionPreference = 'Stop'
+        Set-Location -LiteralPath $Location
+        & (Get-Module MediaNormalizer.Core) {
+            param($Job, $Options, $Channel, $Token)
+            Invoke-NormalizationSlot $Job $Options $Channel $Token
+        } $Job $Options $Channel $Token
+    }
+    $active = [Collections.Generic.Dictionary[int, object]]::new()
+    $next = 0
+    $totals = @{ Success = 0; Analyzed = 0; Skipped = 0; Fail = 0; Cancelled = 0 }
+    try {
+        $pool.Open()
+        Send-NormalizationParallelOverallProgress $EventSink $Progress $Options $State
+        while ($next -lt $jobs.Count -or $active.Count -gt 0) {
+            try {
+                if ($PumpEvents) { $null = $PumpEvents.Invoke() }
+                if ($WorkerContext -and $WorkerContext.FatalError) { throw "[RECOVERY_REQUIRED] $($WorkerContext.FatalError)" }
+            } catch {
+                $control.Failure = $_.Exception.Message
+                $control.Stop.Cancel()
+                $PumpEvents = $null
+            }
+            if ($State.CancelRequested) { $control.Stop.Cancel() }
+            Receive-NormalizationRegistrationAcks $control $workerContext $State
+            $message = $null
+            while ($requests.TryDequeue([ref]$message)) {
+                Receive-NormalizationSlotRequest $control $message $jobs[$message.WorkId - $jobs[0].Id] $State $Options $IsDestinationProtected $workerContext
+            }
+            for ($i = $control.Reservations.Count - 1; $i -ge 0; $i--) {
+                $message = $control.Reservations[$i]
+                $job = $jobs[$message.WorkId - $jobs[0].Id]
+                if ($control.Stop.IsCancellationRequested -or (Test-NormalizationReservationReady $job)) {
+                    $control.Reservations.RemoveAt($i)
+                    Receive-NormalizationSlotRequest $control $message $job $State $Options $IsDestinationProtected $workerContext
+                }
+            }
+            # Limit display draining to give the next control/ACK cycle priority.
+            for ($i = 0; $i -lt 64 -and $display.TryDequeue([ref]$message); $i++) {
+                try { Send-NormalizationParallelDisplay $message $jobs[$message.WorkId - $jobs[0].Id] $Options $Logger $EventSink }
+                catch { $control.Failure = $_.Exception.Message; $control.Stop.Cancel(); $EventSink = $null; $Logger = $null }
+            }
+            foreach ($id in @($active.Keys)) {
+                $task = $active[$id]
+                if (-not $task.Async.IsCompleted -or -not $display.IsEmpty) { continue }
+                $job = $task.Job
+                try {
+                    $records = @($task.Shell.EndInvoke($task.Async))
+                    if ($records.Count -ne 1) { throw "作業 $id の結果件数が不正です: $($records.Count)" }
+                    $job.Record = $records[0]
+                } catch {
+                    $job.Record = [pscustomobject](New-NormalizationReportRecord ([IO.FileInfo]::new($job.Path)) $Options.Mode $Options.AudioOutputFormat)
+                    $job.Record.action = 'failed'
+                    $job.Record.error = $_.Exception.Message
+                    $job.Record.completedAt = (Get-Date).ToString('o')
+                } finally {
+                    $task.Shell.Dispose()
+                    [void]$active.Remove($id)
+                    $job.ReservationResolved = $true
+                }
+                $State.ProgressCurrent++
+                try {
+                    Write-NormalizationParallelFileDone $EventSink $Options $job $job.Record
+                    Send-NormalizationParallelOverallProgress $EventSink $Progress $Options $State
+                } catch {
+                    $control.Failure = $_.Exception.Message; $control.Stop.Cancel(); $EventSink = $null; $Logger = $null; $Progress = $null
+                }
+            }
+            while (-not $control.Stop.IsCancellationRequested -and $active.Count -lt $slotCount -and $next -lt $jobs.Count) {
+                $job = $jobs[$next]
+                try {
+                    if ($EventSink) {
+                        Send-MediaNormalizerStructuredEvent $EventSink 'file-start' @{
+                            runId = $Options.RunId; workId = $job.Id; mode = $Options.Mode; inputPath = $job.Path
+                            fileIndex = $job.Id; total = $State.ProgressTotal
+                        }
+                    }
+                    $channel = @{ WorkId = $job.Id; Requests = $requests; Display = $display; HostRegistration = $null -ne $workerContext }
+                    $shell = [PowerShell]::Create()
+                    try {
+                        $shell.RunspacePool = $pool
+                        $taskInput = @{ Path = $job.Path; Duration = $job.Duration; Inventory = $job.Inventory; Route = $job.Route }
+                        $null = $shell.AddScript($entryPoint.ToString())
+                        foreach ($argument in @($taskInput, $Options, $channel, $control.Stop.Token, (Get-Location).ProviderPath)) {
+                            $null = $shell.AddArgument($argument)
+                        }
+                        $active[$job.Id] = @{ Job = $job; Shell = $shell; Async = $shell.BeginInvoke() }
+                    } catch { $shell.Dispose(); throw }
+                    $next++
+                } catch {
+                    $control.Failure = $_.Exception.Message
+                    $control.Stop.Cancel()
+                }
+            }
+            if ($control.Stop.IsCancellationRequested -and $active.Count -eq 0) { break }
+            if ($active.Count -gt 0) { Start-Sleep -Milliseconds 10 }
+        }
+        foreach ($job in $jobs) {
+            if (-not $job.Record) {
+                $totals.Cancelled++
+                $record = [pscustomobject](New-NormalizationReportRecord ([IO.FileInfo]::new($job.Path)) $Options.Mode $Options.AudioOutputFormat)
+                $record.action = 'cancelled'
+                $record.error = '処理前にキャンセルされました。'
+                $record.completedAt = (Get-Date).ToString('o')
+                if ($Options.Planned) { $State.ReportRecords.Add($record) }
+                $State.ProgressCurrent++
+                Write-NormalizationParallelFileDone $EventSink $Options $job $record
+                continue
+            }
+            $State.ReportRecords.Add($job.Record)
+            switch ($job.Record.action) {
+                'normalized' { $totals.Success++ }
+                'analyzed' { $totals.Analyzed++ }
+                'skipped' { $totals.Skipped++ }
+                'failed' { $totals.Fail++ }
+                'cancelled' { $totals.Cancelled++ }
+            }
+            foreach ($path in $job.TemporaryPaths) {
+                if (-not (Remove-MediaNormalizerTemporaryFile -LiteralPath $path)) {
+                    $control.Failure = "[RECOVERY_REQUIRED] 一時ファイルを回収できません: $path"
+                }
+            }
+        }
+        Send-NormalizationParallelOverallProgress $EventSink $Progress $Options $State
+        if ($control.Failure) {
+            $State.ParallelFailure = if ($control.Failure.StartsWith('[RECOVERY_REQUIRED]')) { $control.Failure }
+                else { "[RECOVERY_REQUIRED] $($control.Failure)" }
+            if ($WorkerContext) { $WorkerContext.RecoveryRequired = $true }
+            $totals.Fail++
+            if ($Logger) { $null = $Logger.Invoke($State.ParallelFailure) }
+        }
+        return $totals
+    } finally {
+        $control.Stop.Cancel()
+        # Every outstanding synchronous call must be answered before the pool can close.
+        foreach ($pending in @($control.Acks)) {
+            Complete-NormalizationRequest $pending.Request $null ([OperationCanceledException]::new())
+        }
+        foreach ($pending in @($control.Reservations)) {
+            Complete-NormalizationRequest $pending $null ([OperationCanceledException]::new())
+        }
+        while ($active.Count -gt 0) {
+            $message = $null
+            while ($requests.TryDequeue([ref]$message)) {
+                Receive-NormalizationSlotRequest $control $message $jobs[$message.WorkId - $jobs[0].Id] $State $Options $IsDestinationProtected $workerContext
+            }
+            foreach ($id in @($active.Keys)) {
+                $task = $active[$id]
+                if ($task.Async.IsCompleted) {
+                    try { $null = $task.Shell.EndInvoke($task.Async) } catch { }
+                    $task.Shell.Dispose()
+                    [void]$active.Remove($id)
+                }
+            }
+            if ($active.Count -gt 0) { Start-Sleep -Milliseconds 10 }
+        }
+        $pool.Dispose()
+        $control.Stop.Dispose()
+    }
+}
+
 function Invoke-Normalize {
     [CmdletBinding()]
     param(
@@ -2563,6 +3432,7 @@ function Invoke-Normalize {
         [scriptblock]$GetTargetExtensions,
         [scriptblock]$PumpEvents,
         [int]$SpeedPercent = 100,
+        [ValidateRange(1, 2)][int]$MaxParallelFiles = (Get-MediaNormalizerDefaultMaxParallelFiles),
         [hashtable]$SpeedPercentByPath,
         [ValidateSet('mp3', 'm4a', 'aac', 'flac', 'wav', 'opus', 'ogg')]
         [string]$AudioOutputFormat = 'mp3',
@@ -2583,6 +3453,11 @@ function Invoke-Normalize {
 
     if (-not $Logger) { $Logger = { param($m) Write-Host $m } }
     $planned = $null -ne $InputInventories
+    $fileLogger = $Logger
+    $overallProgress = $Progress
+    if ($MaxParallelFiles -eq 2) {
+        $Logger = { param($message) $null = $fileLogger.Invoke("[全体] $message") }.GetNewClosure()
+    }
     $activeFileContext = [pscustomobject]@{ InputPath = $null }
     if ($EventSink) {
         $callbacks = New-MediaNormalizerEventCallbacks -EventSink $EventSink -Logger $Logger `
@@ -2633,7 +3508,11 @@ function Invoke-Normalize {
         return (Complete-MediaNormalizerRunEarly $EventSink $RunId @{ Success = 0; Fail = 1; Cancelled = 0; Skipped = 0 })
     }
 
-    $preflight = Get-MediaNormalizerRuntimePreflight -AnalyzeOnly:$AnalyzeOnly -Logger $Logger
+    $preflight = if (Test-MediaNormalizerCancellationRequested -State $State -CancellationToken $CancellationToken) {
+        @{ Available = $true; FfmpegNormalize = $null }
+    } else {
+        Get-MediaNormalizerRuntimePreflight -AnalyzeOnly:$AnalyzeOnly -Logger $Logger
+    }
     if (-not $preflight.Available) {
         return (Complete-MediaNormalizerRunEarly $EventSink $RunId @{ Success = 0; Fail = 1; Cancelled = 0; Skipped = 0 })
     }
@@ -2695,344 +3574,74 @@ function Invoke-Normalize {
     & $Logger ''
     $ok = 0; $fail = 0; $cancelled = 0; $skipped = 0; $analyzed = 0
     $firstRecord = $State.ReportRecords.Count
-    $fileIndex = 0
-    foreach ($f in $files) {
-        $fileIndex++
-        $activeFileContext.InputPath = $f.FullName
-        if ($EventSink) {
-            $eventIndex = if ($planned) { $State.ProgressCurrent + 1 } else { $fileIndex }
-            $eventTotal = if ($planned) { $State.ProgressTotal } else { $files.Count }
-            Send-MediaNormalizerFileStartEvent -EventSink $EventSink -RunId $RunId -File $f -Index $eventIndex -Total $eventTotal
-        }
-        if (-not $planned -and (Test-MediaNormalizerCancellationRequested -State $State -CancellationToken $CancellationToken)) {
-            & $Logger "[CANCEL] $($f.Name) -- ユーザー要求によりスキップ"
-            $cancelled++
+    $fileOptions = @{
+        Mode = $Mode; InputDir = $InputDir; OutputDir = $OutputDir; Target = $Target; TruePeak = $TruePeak
+        CollisionPolicy = $CollisionPolicy; OutputSettings = $outputSettings
+        AudioOutputFormat = $AudioOutputFormat; Bitrate = $Bitrate; SampleRate = $SampleRate
+        RunId = $RunId; DefaultSpeedPercent = $defaultSpeedPercent
+        SpeedPercentByPath = $SpeedPercentByPath; AnalyzeOnly = $AnalyzeOnly; SkipIfNormalized = $SkipIfNormalized
+        PreserveHierarchy = $PreserveHierarchy; Planned = $planned; Ffnorm = $ffnorm; CliMode = [bool]$CliMode
+    }
+    if ($MaxParallelFiles -eq 2) {
+        if ($Analyzer) { throw 'カスタム解析コールバックは同時1件の処理で使用してください。' }
+        $result = Invoke-NormalizationParallelStage -State $State -Files $files -Options $fileOptions `
+            -InputInventories $InputInventories -IsDestinationProtected $isDestinationProtected `
+            -Logger $fileLogger -Progress $overallProgress -PumpEvents $PumpEvents -EventSink $EventSink `
+            -CancellationToken $CancellationToken
+        $ok = $result.Success; $analyzed = $result.Analyzed; $skipped = $result.Skipped
+        $fail = $result.Fail; $cancelled = $result.Cancelled
+    } else {
+        $fileIndex = 0
+        foreach ($f in $files) {
+            if ($CliMode -and $PumpEvents) { $null = $PumpEvents.Invoke() }
+            $fileIndex++
+            $activeFileContext.InputPath = $f.FullName
+            if ($EventSink) {
+                $eventIndex = if ($planned) { $State.ProgressCurrent + 1 } else { $fileIndex }
+                $eventTotal = if ($planned) { $State.ProgressTotal } else { $files.Count }
+                Send-MediaNormalizerFileStartEvent -EventSink $EventSink -RunId $RunId -File $f -Index $eventIndex -Total $eventTotal
+            }
+            if (-not $planned -and (Test-MediaNormalizerCancellationRequested -State $State -CancellationToken $CancellationToken)) {
+                & $Logger "[CANCEL] $($f.Name) -- ユーザー要求によりスキップ"
+                $cancelled++
+                if ($EventSink) {
+                    Send-MediaNormalizerFileDoneEvent -EventSink $EventSink -RunId $RunId -InputPath $f.FullName `
+                        -Status 'cancelled' -Message 'User cancellation requested before file processing.'
+                }
+                continue
+            }
+
+            $inventorySnapshot = if ($planned) { $InputInventories[$f.FullName] } else { $null }
+            $record = Invoke-NormalizationFile @fileOptions -State $State -f $f -InputInventorySnapshot $inventorySnapshot `
+                -Logger $Logger -Progress $Progress -PumpEvents $PumpEvents -CancellationToken $CancellationToken `
+                -IsDestinationProtected $isDestinationProtected -Analyzer $Analyzer -EventSink $EventSink
+            $State.ReportRecords.Add($record)
+            switch ($record.action) {
+                'normalized' { $ok++ }
+                'analyzed' { $analyzed++ }
+                'skipped' { $skipped++ }
+                'failed' { $fail++ }
+                'cancelled' { $cancelled++ }
+            }
+
             if ($EventSink) {
                 Send-MediaNormalizerFileDoneEvent -EventSink $EventSink -RunId $RunId -InputPath $f.FullName `
-                    -Status 'cancelled' -Message 'User cancellation requested before file processing.'
+                    -OutputPath $record.outputPath -Status $record.action `
+                    -Measurements @{ before = $record.before; after = $record.after } -SkipReason $record.skipReason -Message $(if ($record.error) { $record.error } else { $record.reason })
             }
-            continue
+            $activeFileContext.InputPath = $null
+            $State.CurrentFileElapsedSec = 0.0
+            if ($State.DurationMap.ContainsKey($f.FullName)) {
+                $fileDur = $State.DurationMap[$f.FullName]
+                if ($fileDur -and $fileDur -gt 0) {
+                    $State.ProcessedDurationSec += $fileDur
+                }
+            }
+            $State.ProgressCurrent++
+            if ($Progress) { & $Progress $State.ProgressCurrent $State.ProgressTotal }
+            & $Logger ''
         }
 
-        & $Logger "[PROCESS] $($f.FullName)"
-        $speedTemp = $null
-        $workingOutPath = $null
-        $record = New-NormalizationReportRecord `
-            -File $f `
-            -Mode $Mode `
-            -AudioOutputFormat $AudioOutputFormat
-        $record.loudnessWarning = $configuration['loudnessWarning']
-
-        try {
-            if ($planned -and (Test-MediaNormalizerCancellationRequested -State $State -CancellationToken $CancellationToken)) {
-                throw [OperationCanceledException]::new('処理前にキャンセルされました。')
-            }
-            $currentSpeedPercent = Get-NormalizationCurrentSpeedPercent `
-                -File $f `
-                -DefaultSpeedPercent $defaultSpeedPercent `
-                -SpeedPercentByPath $SpeedPercentByPath
-            & $Logger "  [INFO ] 再生速度: $currentSpeedPercent%"
-
-            $currentDur = Get-NormalizationCurrentDuration -State $State -File $f
-
-            $inputInventory = $null
-            if ($planned) {
-                $inputInventory = $InputInventories[$f.FullName]
-                $currentInput = Get-MediaInputFileInfo -Path $f.FullName
-                if (-not $currentInput -or $currentInput.FullName -cne $inputInventory.ResolvedPath -or
-                    $currentInput.Length -ne $inputInventory.Length -or $currentInput.LastWriteTimeUtc.Ticks -ne $inputInventory.LastWriteTicks) {
-                    throw '入力が変更されました。再スキャンしてください。'
-                }
-                if ($AnalyzeOnly) { $record.outputFormat = $null }
-            }
-            if ($Mode -eq 'video' -and $currentSpeedPercent -ne 100) {
-                if (-not $inputInventory) {
-                    $inputInventory = Get-MediaInventory -FilePath $f.FullName `
-                        -State $State -Logger $Logger -Progress $Progress -PumpEvents $PumpEvents -CliMode:$CliMode `
-                        -CancellationToken $CancellationToken
-                }
-                $speedSafety = Test-VideoSpeedChangeSafety -Inventory $inputInventory
-                if (-not $speedSafety.IsSafe) {
-                    throw (
-                        'HDR・10bit以上または広色域の映像は、色情報を保持できないため速度変更できません。' +
-                        ' 速度100%で処理するか、対応する外部映像処理を使用してください。 ' +
-                        ($speedSafety.Reasons -join '; '))
-                }
-                if ($inputInventory.StreamCounts.subtitle -gt 0 -or
-                    $inputInventory.ChapterCount -gt 0) {
-                    throw (
-                        '字幕またはチャプターを含む動画は、時刻情報を正確に保持するため ' +
-                        '再生速度100%で処理してください。')
-                }
-            }
-
-            $beforeAnalysis = if ($Analyzer) {
-                & $Analyzer $f.FullName $Target $TruePeak
-            } else {
-                Get-MediaLoudnessAnalysis -FilePath $f.FullName -Target $Target -TruePeak $TruePeak `
-                    -State $State -Logger $Logger -Progress $Progress -PumpEvents $PumpEvents -CliMode:$CliMode `
-                    -CancellationToken $CancellationToken `
-                    -CurrentFileDurationSec $currentDur -PhaseLabel '解析中' -PreloadedInventory $inputInventory
-            }
-            $record.before = $beforeAnalysis
-            $measurements = Write-NormalizationMeasurements -Analysis $beforeAnalysis -Logger $Logger
-
-            if ($AnalyzeOnly) {
-                $record.action = 'analyzed'
-                $analyzed++
-                & $Logger "[ANALYZED] $($f.Name)"
-            } elseif ($measurements.Total -gt 0 -and $measurements.Silent -eq $measurements.Total) {
-                $record.action = 'skipped'
-                $record.skipReason = 'silent'
-                $record.reason = '無音のため正規化対象外。指定した形式・速度変換も未実施。'
-                $skipped++
-                & $Logger "[SKIP  ] $($f.Name) — $($record.reason)"
-            } elseif ($measurements.Unmeasurable -gt 0) {
-                throw '測定不能の音声トラックがあるため、目標適合を確認できません。'
-            } elseif ($measurements.Silent -gt 0) {
-                throw '無音トラックと有音トラックが混在するため未対応です。'
-            } else {
-                Set-NormalizationSampleRateRecord $record $outputSettings $Logger
-                $outExt = if ($Mode -eq 'audio') { $outputSettings.AudioProfile.Extension } else { $f.Extension.ToLowerInvariant() }
-                $inputRoot = if (Test-Path -LiteralPath $InputDir -PathType Container) {
-                    $InputDir
-                } elseif (Test-Path -LiteralPath $InputDir -PathType Leaf) {
-                    Split-Path -Parent $InputDir
-                } else {
-                    Split-Path -Parent $f.FullName
-                }
-                $fileOutputDir = Resolve-MediaOutputDirectory `
-                    -InputRoot $inputRoot `
-                    -InputFilePath $f.FullName `
-                    -OutputRoot $OutputDir `
-                    -PreserveHierarchy:$PreserveHierarchy
-                if (-not (Test-Path -LiteralPath $fileOutputDir -PathType Container)) {
-                    [void][IO.Directory]::CreateDirectory($fileOutputDir)
-                }
-
-                $baseName = [IO.Path]::GetFileNameWithoutExtension($f.Name)
-                $expectedOutPath = Resolve-UniqueOutputPath `
-                    -State $State `
-                    -Directory $fileOutputDir `
-                    -BaseName $baseName `
-                    -Extension $outExt `
-                    -Policy $CollisionPolicy `
-                    -Logger $Logger -IsProtectedInput $isDestinationProtected
-
-                if (-not $expectedOutPath) {
-                    $record.action = 'skipped'
-                    $record.reason = '既存出力ファイルとの衝突 (policy=skip)'
-                    $record.skipReason = 'collision'
-                    $skipped++
-                    & $Logger "  [SKIP  ] $($record.reason)"
-                } else {
-                    $workingOutPath = New-SafeOutputPath -FinalPath $expectedOutPath -RunId $RunId
-                    Register-NormalizationTemporaryOutputIfSupported $State $RunId $f.FullName $workingOutPath $expectedOutPath primary $PumpEvents
-                    if (-not $inputInventory) {
-                        $inputInventory = Get-MediaInventory -FilePath $f.FullName `
-                            -State $State -Logger $Logger -Progress $Progress -PumpEvents $PumpEvents -CliMode:$CliMode `
-                            -CancellationToken $CancellationToken
-                    }
-                    if ($Mode -eq 'audio' -and
-                        $inputInventory.StreamCounts.audio -gt 1) {
-                        & $Logger (
-                            "  [WARN ] 入力に $($inputInventory.StreamCounts.audio) 個の音声トラックがあります。" +
-                            "$($AudioOutputFormat.ToUpperInvariant()) 出力では形式やエンコーダーの制約により " +
-                            'トラックが減る場合があります。処理後の検証結果をレポートへ記録します。')
-                    }
-                    $needResult = Test-NormalizationNeeded `
-                        -Analysis $beforeAnalysis `
-                        -Target $Target `
-                        -TruePeak $TruePeak `
-                        -Tolerance $outputSettings.CopyTolerance
-                    $sameFormat = [string]::Equals(
-                        $f.Extension,
-                        $outExt,
-                        [StringComparison]::OrdinalIgnoreCase)
-                    $sameFormat = $sameFormat -and (Test-MediaNormalizerContainer $inputInventory $outExt.TrimStart('.')) -and
-                        ($Mode -eq 'video' -or $inputInventory.RealVideoCount -eq 0)
-                    $inputRateMatches = @($inputInventory.StreamTags | Where-Object {
-                        $_.Type -eq 'audio' -and [string]$_.SampleRate -ne [string]$outputSettings.EffectiveSampleRate
-                    }).Count -eq 0
-                    $canCopyWithoutEncoding = (
-                        $SkipIfNormalized -and
-                        -not $needResult.Needed -and
-                        $sameFormat -and $inputRateMatches -and
-                        $currentSpeedPercent -eq 100)
-
-                    if ($canCopyWithoutEncoding) {
-                        Copy-Item -LiteralPath $f.FullName -Destination $workingOutPath
-                        $record.action = 'skipped'
-                        $record.skipReason = 'already-compliant'
-                        $record.reason = "目標値との差が $($outputSettings.CopyTolerance) LU 以内で、True Peak・形式・サンプルレートが適合"
-                        & $Logger "  [SKIP  ] 正規化不要: $($record.reason)"
-                    } else {
-                        $sourcePath = $f.FullName
-                        $intermediateProfile = $null
-
-                        if ($currentSpeedPercent -ne 100) {
-                            $intermediateProfile = Get-SpeedIntermediateProfile `
-                                -Mode $Mode `
-                                -InputExtension $f.Extension `
-                                -Inventory $inputInventory
-                            $record.speedIntermediateProfile = $intermediateProfile
-                            & $Logger (
-                                "  [INFO ] 中間形式: $($intermediateProfile.ProfileId) " +
-                                "($($intermediateProfile.Codec)$($intermediateProfile.ContainerExtension)) " +
-                                "- $($intermediateProfile.SelectionReason)")
-                            if ($intermediateProfile.AncillaryFallback -eq 'DropWithWarning') {
-                                & $Logger (
-                                    '  [WARN ] 速度変更のため timecode / attachment 等の data ストリームを除外しました。' +
-                                    ' 再生速度100%であれば保持できます。')
-                            }
-                            $speedTempExt = $intermediateProfile.ContainerExtension
-                            $speedTemp = Join-Path ([IO.Path]::GetTempPath()) (
-                                "media-normalizer-$RunId-speed-$([guid]::NewGuid().ToString('N'))$speedTempExt")
-                            Register-NormalizationTemporaryOutputIfSupported $State $RunId $f.FullName $speedTemp $expectedOutPath speed $PumpEvents
-                            $speedArgs = New-FfmpegSpeedArguments `
-                                -Mode $Mode `
-                                -InputPath $f.FullName `
-                                -OutputPath $speedTemp `
-                                -SpeedPercent $currentSpeedPercent `
-                                -IntermediateProfile $intermediateProfile `
-                                -Inventory $inputInventory
-                            & $Logger "  [CMD] ffmpeg $(ConvertTo-DisplayCommandArguments -Arguments $speedArgs)"
-                            $speedResult = Invoke-MediaNormalizerProcess `
-                                -FilePath (Resolve-MediaNormalizerExecutable -Name FFmpeg) `
-                                -Arguments $speedArgs `
-                                -State $State `
-                                -PhaseLabel '速度変更中' `
-                                -Logger $Logger `
-                                -Progress $Progress `
-                                -PumpEvents $PumpEvents `
-                                -CliMode:$CliMode `
-                                -CancellationToken $CancellationToken `
-                                -CurrentFileDurationSec $currentDur `
-                                -LongRunningMessage '速度変更前処理が長時間実行中です。' `
-                                -TrackElapsedForEta $true `
-                                -TrackPhaseProgress $true `
-                                -ProgressSpeedFactor ([double]$currentSpeedPercent / 100.0) `
-                                -ProgressScale 0.5 `
-                                -WriteProgressFile
-                            if ($speedResult.ExitCode -ne 0 -or
-                                -not (Test-Path -LiteralPath $speedTemp -PathType Leaf)) {
-                                throw "速度変更に失敗しました (exit=$($speedResult.ExitCode)): $($speedResult.StderrText)"
-                            }
-                            $sourcePath = $speedTemp
-                        }
-
-                        $record.encoderTruePeakDbtp = $outputSettings.EncoderPeakLimit
-                        if ($outputSettings.EncoderPeakLimit -lt $TruePeak) {
-                            $record.encoderTruePeakMarginDb = $TruePeak - $outputSettings.EncoderPeakLimit
-                            $record.encoderTruePeakReason = '非可逆エンコード後の True Peak 超過を抑えるため。'
-                        }
-                        $ffArgs = New-FfmpegNormalizeArguments `
-                            -Mode $Mode `
-                            -InputPath $sourcePath `
-                            -OutputPath $workingOutPath `
-                            -Target $Target `
-                            -TruePeak $outputSettings.EncoderPeakLimit `
-                            -Bitrate $Bitrate `
-                            -SampleRate $SampleRate `
-                            -AudioOutputFormat $AudioOutputFormat
-                        $allArgs = @($ffnorm.Args) + $ffArgs
-                        & $Logger "  [CMD] $($ffnorm.Cmd) $(ConvertTo-DisplayCommandArguments -Arguments $allArgs)"
-                        $normalizeResult = Invoke-MediaNormalizerProcess `
-                            -FilePath $ffnorm.Cmd `
-                            -Arguments $allArgs `
-                            -State $State `
-                            -PhaseLabel '正規化中' `
-                            -Logger $Logger `
-                            -Progress $Progress `
-                            -PumpEvents $PumpEvents `
-                            -CliMode:$CliMode `
-                            -CancellationToken $CancellationToken `
-                            -CurrentFileDurationSec $currentDur `
-                            -LongRunningMessage '正規化処理が長時間実行中です。' `
-                            -TrackElapsedForEta $true `
-                            -TrackPhaseProgress $true `
-                            -ProgressSpeedFactor ([double]$currentSpeedPercent / 100.0)
-                        $exitCode = $normalizeResult.ExitCode
-                        Write-NormalizationProcessOutput -Result $normalizeResult -Logger $Logger
-                        if ($exitCode -ne 0 -or
-                            -not (Test-Path -LiteralPath $workingOutPath -PathType Leaf)) {
-                            throw "正規化に失敗しました (exit=$exitCode)"
-                        }
-                        $record.action = 'normalized'
-                    }
-
-                    if ($Mode -eq 'video' -and $record.action -eq 'normalized') {
-                        Restore-MediaNormalizerTrackCreationTimes -InputPath $f.FullName -OutputPath $workingOutPath
-                    }
-                    $outputInventory = Get-MediaInventory -FilePath $workingOutPath `
-                        -State $State -Logger $Logger -Progress $Progress -PumpEvents $PumpEvents -CliMode:$CliMode `
-                        -CancellationToken $CancellationToken
-                    $validationOptions = @{
-                        Record = $record; InputInventory = $inputInventory; OutputInventory = $outputInventory
-                        Mode = $Mode; OutExt = $outExt; EffectiveSampleRate = $outputSettings.EffectiveSampleRate
-                        AllowAncillaryStreamDrop = $Mode -eq 'video' -and $currentSpeedPercent -ne 100
-                        Analyzer = $Analyzer; WorkingOutPath = $workingOutPath; Target = $Target; TruePeak = $TruePeak
-                        State = $State; Logger = $Logger; Progress = $Progress; PumpEvents = $PumpEvents
-                        CliMode = $CliMode; CancellationToken = $CancellationToken; CurrentDur = $currentDur
-                    }
-                    Assert-NormalizationOutput @validationOptions
-                    Assert-NormalizationDestination $State $CancellationToken $isDestinationProtected $expectedOutPath
-                    $replaceAllowed = $CollisionPolicy -eq 'overwrite' -and
-                        [IO.Path]::GetFileName($expectedOutPath) -ceq ($baseName + $outExt)
-                    Complete-SafeOutput -TemporaryPath $workingOutPath -FinalPath $expectedOutPath -NoReplace:(-not $replaceAllowed)
-                    $workingOutPath = $null
-                    $record.outputPath = $expectedOutPath
-
-                    if ($record.action -eq 'skipped') {
-                        $skipped++
-                        & $Logger "[SKIP OK] $($f.Name) → $expectedOutPath"
-                    } else {
-                        $ok++
-                        & $Logger "[  OK  ] $($f.Name) → $expectedOutPath"
-                    }
-                }
-            }
-        } catch {
-            $record.error = $_.Exception.Message
-            $record.skipReason = $null
-            if (Test-MediaNormalizerCancellationRequested -State $State -CancellationToken $CancellationToken) {
-                $record.action = 'cancelled'
-                & $Logger "[CANCEL] $($f.Name) -- 実行中にキャンセルされました"
-                $cancelled++
-            } else {
-                $record.action = 'failed'
-                & $Logger "[FAIL  ] $($f.Name) -- $($_.Exception.Message)"
-                if ($EventSink) { Send-MediaNormalizerFileErrorEvent -EventSink $EventSink -RunId $RunId -InputPath $f.FullName -Message $_.Exception.Message }
-                $fail++
-            }
-        } finally {
-            foreach ($temporaryPath in @($speedTemp, $workingOutPath)) {
-                if ($temporaryPath -and
-                    -not (Remove-MediaNormalizerTemporaryFile -LiteralPath $temporaryPath)) {
-                    & $Logger "  [WARN ] 一時ファイルを削除できませんでした: $temporaryPath"
-                }
-            }
-            $State.RunningProcess = $null
-            $record.completedAt = (Get-Date).ToString('o')
-            $State.ReportRecords.Add([pscustomobject]$record)
-        }
-
-        if ($EventSink) {
-            Send-MediaNormalizerFileDoneEvent -EventSink $EventSink -RunId $RunId -InputPath $f.FullName `
-                -OutputPath $record.outputPath -Status $record.action `
-                -Measurements @{ before = $record.before; after = $record.after } -SkipReason $record.skipReason -Message $(if ($record.error) { $record.error } else { $record.reason })
-        }
-        $activeFileContext.InputPath = $null
-        $State.CurrentFileElapsedSec = 0.0
-        if ($State.DurationMap.ContainsKey($f.FullName)) {
-            $fileDur = $State.DurationMap[$f.FullName]
-            if ($fileDur -and $fileDur -gt 0) {
-                $State.ProcessedDurationSec += $fileDur
-            }
-        }
-        $State.ProgressCurrent++
-        if ($Progress) { & $Progress $State.ProgressCurrent $State.ProgressTotal }
-        & $Logger ''
     }
 
     & $Logger '============================================'
@@ -3073,6 +3682,7 @@ function Invoke-NormalizeCli {
         [ValidateSet('audio', 'video', 'both')][string]$Mode = 'audio',
         [string]$Preset = 'デフォルト',
         [int]$SpeedPercent = 100,
+        [ValidateRange(1, 2)][int]$MaxParallelFiles = (Get-MediaNormalizerDefaultMaxParallelFiles),
         [ValidateSet('mp3', 'm4a', 'aac', 'flac', 'wav', 'opus', 'ogg')]
         [string]$AudioOutputFormat = 'mp3',
         [switch]$AnalyzeOnly,
@@ -3086,7 +3696,8 @@ function Invoke-NormalizeCli {
     )
 
     $state = $null
-    $handler = $null
+    $restoreConsole = $false
+    $readCancelKey = $null
     $cliExitCode = 2
     try {
         $presetsPath = Join-Path $PSScriptRoot '..\assets\presets.json'
@@ -3120,12 +3731,29 @@ function Invoke-NormalizeCli {
         }
 
         $state = New-MediaNormalizerState
-        $handler = [ConsoleCancelEventHandler]{
-            param($sender, $eventArgs)
-            $eventArgs.Cancel = $true
-            $state.CancelRequested = $true
+        if (-not [Console]::IsInputRedirected) {
+            try {
+                $previousConsoleMode = [Console]::TreatControlCAsInput
+                # Use an input byte so PowerShell's host does not stop the owning pipeline.
+                [Console]::TreatControlCAsInput = $true
+                $restoreConsole = $true
+                $state.TerminalInput = $true
+                $readCancelKey = {
+                    try {
+                        while ([Console]::KeyAvailable) {
+                            $key = [Console]::ReadKey($true)
+                            if ($key.KeyChar -eq [char]3 -or
+                                ($key.Key -eq [ConsoleKey]::C -and ($key.Modifiers -band [ConsoleModifiers]::Control))) {
+                                $state.CancelRequested = $true
+                                break
+                            }
+                        }
+                    } catch [InvalidOperationException] { }
+                    catch [IO.IOException] { }
+                }.GetNewClosure()
+            } catch [InvalidOperationException] { }
+            catch [IO.IOException] { }
         }
-        [Console]::add_CancelKeyPress($handler)
 
         [string[]]$effectiveInputPaths = @(
             if ($InputPath -and $InputPath.Count -gt 0) {
@@ -3154,7 +3782,10 @@ function Invoke-NormalizeCli {
         $state.FileIndex = @{}
         foreach ($f in $files) {
             $state.FileIndex[$f.FullName] = $f
-            $state.DurationMap[$f.FullName] = Get-MediaDuration -State $state -FilePath $f.FullName
+            if ($readCancelKey) { $null = $readCancelKey.Invoke() }
+            if (-not $state.CancelRequested) {
+                $state.DurationMap[$f.FullName] = Get-MediaDuration -State $state -FilePath $f.FullName
+            }
         }
 
         $state.ProgressCurrent = 0
@@ -3183,6 +3814,7 @@ function Invoke-NormalizeCli {
                 -TargetFiles $audioFiles `
                 -Logger { param($m) Write-Host $m } `
                 -SpeedPercent $speedPercent `
+                -MaxParallelFiles $MaxParallelFiles `
                 -AudioOutputFormat $AudioOutputFormat `
                 -AnalyzeOnly:$AnalyzeOnly `
                 -SkipIfNormalized:$SkipIfNormalized `
@@ -3191,9 +3823,10 @@ function Invoke-NormalizeCli {
                 -PreserveHierarchy:$PreserveHierarchy `
                 -ReportPath $ReportPath `
                 -ReportMode $Mode `
+                -PumpEvents $readCancelKey `
                 -CliMode
         }
-        if ($Mode -in @('video', 'both') -and -not ($AnalyzeOnly -and $Mode -eq 'both')) {
+        if (-not $state.ParallelFailure -and $Mode -in @('video', 'both') -and -not ($AnalyzeOnly -and $Mode -eq 'both')) {
             $videoFiles = @($files | Where-Object { $_.Extension.ToLower() -in $videoExts })
             $state.ProgressTotal += $videoFiles.Count
             $results += Invoke-Normalize `
@@ -3210,6 +3843,7 @@ function Invoke-NormalizeCli {
                 -TargetFiles $videoFiles `
                 -Logger { param($m) Write-Host $m } `
                 -SpeedPercent $speedPercent `
+                -MaxParallelFiles $MaxParallelFiles `
                 -AnalyzeOnly:$AnalyzeOnly `
                 -SkipIfNormalized:$SkipIfNormalized `
                 -NormalizationTolerance $NormalizationTolerance `
@@ -3217,6 +3851,7 @@ function Invoke-NormalizeCli {
                 -PreserveHierarchy:$PreserveHierarchy `
                 -ReportPath $ReportPath `
                 -ReportMode $Mode `
+                -PumpEvents $readCancelKey `
                 -CliMode
         }
 
@@ -3230,21 +3865,26 @@ function Invoke-NormalizeCli {
             }
         }
 
-        if ($hasFail) { $cliExitCode = 1 }
+        if ($state.ParallelFailure) { $cliExitCode = 4 }
+        elseif ($hasFail) { $cliExitCode = 1 }
         elseif ($hasCancel) { $cliExitCode = 1 }
         else { $cliExitCode = 0 }
     } catch {
         Write-Error $_
         $cliExitCode = if ([string]$_.Exception.Message -match '\[RECOVERY_REQUIRED\]') { 4 } else { 2 }
     } finally {
-        if ($handler) {
-            [Console]::remove_CancelKeyPress($handler)
+        if ($restoreConsole) {
+            try { [Console]::TreatControlCAsInput = $previousConsoleMode }
+            catch [InvalidOperationException] { }
+            catch [IO.IOException] { }
         }
-        if ($state -and $state.RunningProcess -and -not $state.RunningProcess.HasExited) {
+        foreach ($entry in $(if ($state) { @($state.Processes.Values) })) {
+            $process = $entry.Process
+            if (-not $process -or $process.HasExited) { continue }
             if ((Get-MediaNormalizerPlatform) -eq 'Windows') {
-                & taskkill.exe /T /F /PID $state.RunningProcess.Id 2>&1 | Out-Null
+                & taskkill.exe /T /F /PID $process.Id 2>&1 | Out-Null
             } else {
-                $stopResult = Stop-MediaNormalizerProcessTree -RootProcessId $state.RunningProcess.Id -GracePeriodSeconds 5
+                $stopResult = Stop-MediaNormalizerProcessTree -RootProcessId $process.Id -GracePeriodSeconds 5
                 if (-not $stopResult.Stopped) {
                     Write-Error "[RECOVERY_REQUIRED] 外部process treeを停止できません: $($stopResult.RemainingProcessIds -join ',')"
                     $cliExitCode = 4

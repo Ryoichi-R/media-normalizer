@@ -353,6 +353,28 @@ Describe 'MediaNormalizer.Core coverage contracts' {
                     -ReportPath (Join-Path $tmp 'fail.json') -Logger { param($message) }
                 $failResult.Fail | Should -Be 1
                 $failState.ReportRecords[0].action | Should -Be 'failed'
+
+                Mock Invoke-MediaNormalizerProcess {
+                    [pscustomobject]@{ ExitCode = 1; StdoutText = ''; StderrText = '[Errno 28] No space left on device' }
+                }
+                Mock Get-SpeedIntermediateProfile {
+                    [pscustomobject]@{ ProfileId = 'fixture'; Codec = 'flac'; ContainerExtension = '.flac'
+                        SelectionReason = 'fixture'; AncillaryFallback = $null }
+                }
+                Mock New-FfmpegSpeedArguments { @('-fixture') }
+                foreach ($speed in @(100, 120)) {
+                    $storageLog = [Collections.Generic.List[string]]::new()
+                    $state = New-MediaNormalizerState
+                    $storageFailure = Invoke-Normalize -State $state -Mode audio -InputDir $tmp `
+                        -OutputDir (Join-Path $tmp "disk-full-$speed") -Target -16.0 -TruePeak -1.0 `
+                        -Bitrate '192k' -SampleRate '48000' -CollisionPolicy rename -TargetFiles ([IO.FileInfo]$input) `
+                        -Analyzer $analyzer -SpeedPercent $speed -ReportPath (Join-Path $tmp "disk-full-$speed.json") `
+                        -Logger { param($message) $storageLog.Add($message) }
+                    $storageFailure.Fail | Should -Be 1
+                    $expectedVolume = if ($speed -eq 100) { '出力先' } else { 'システム一時フォルダー' }
+                    $storageLog -join [Environment]::NewLine | Should -Match "容量不足.*$expectedVolume.*-MaxParallelFiles 1"
+                    Test-Path -LiteralPath $input | Should -BeTrue
+                }
             } finally {
                 Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
             }

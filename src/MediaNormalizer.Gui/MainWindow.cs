@@ -44,6 +44,8 @@ public sealed class MainWindow : Window
     private readonly TextBox _log = new() { IsReadOnly = true, AcceptsReturn = true, TextWrapping = Avalonia.Media.TextWrapping.Wrap, MinHeight = 100 };
     private readonly StackPanel _rowsPanel = new() { Spacing = 4 };
     private readonly List<FileRow> _rows = [];
+    private readonly Dictionary<(string RunId, int WorkId), TextBlock> _workRows = [];
+    private int _maxParallelFiles;
     private readonly Dictionary<string, (bool Selected, decimal? Speed)> _rowState = new(StringComparer.Ordinal);
     private decimal? _previousScanSpeed;
     private readonly List<string> _paths = [];
@@ -69,6 +71,7 @@ public sealed class MainWindow : Window
         _runtime = runtime;
         _settings = new SettingsStore(Path.Combine(runtime.StorageRoot, "settings.json"));
         _saved = _settings.Read();
+        _maxParallelFiles = _saved.Values.MaxParallelFiles;
         Icon = new WindowIcon(Avalonia.Platform.AssetLoader.Open(new Uri("avares://MediaNormalizer.Gui/Assets/media-normalizer-icon.png")));
         Title = "Media Normalizer"; Width = 1180; Height = 830; MinWidth = 1100; MinHeight = 650;
         _input.Text = _saved.Values.InputDir; _output.Text = _saved.Values.OutputDir;
@@ -95,7 +98,8 @@ public sealed class MainWindow : Window
         settings.Click += (_, _) =>
         {
             if (_settingsWindow is not null) { _settingsWindow.Activate(); return; }
-            _settingsWindow = new SettingsWindow(AppBuildInfo.Load());
+            _settingsWindow = new SettingsWindow(AppBuildInfo.Load(), maxParallelFiles: _maxParallelFiles,
+                changeParallelFiles: count => { _maxParallelFiles = count; SaveSettings(); });
             _settingsWindow.Closed += (_, _) => _settingsWindow = null;
             _settingsWindow.Show(this);
         };
@@ -327,7 +331,7 @@ public sealed class MainWindow : Window
             ["plannedFiles"] = selected.Select(row => new { path = row.Path, formats = row.Formats, size = row.Size, modifiedTicks = row.ModifiedTicks }).ToArray(),
             ["target"] = (double)(_target.Value ?? -16), ["truePeak"] = (double)(_peak.Value ?? -1),
             ["bitrate"] = preset.GetProperty("bitrate").GetString(), ["sampleRate"] = preset.GetProperty("sampleRate").GetInt32().ToString(CultureInfo.InvariantCulture),
-            ["audioOutputFormat"] = PresetAudioFormat, ["speedPercent"] = (int)(_speed.Value ?? 100),
+            ["audioOutputFormat"] = PresetAudioFormat, ["maxParallelFiles"] = _maxParallelFiles, ["speedPercent"] = (int)(_speed.Value ?? 100),
             ["speedPercentByPath"] = selected.ToDictionary(r => r.Path, r => (int)(r.Speed.Value ?? 100), StringComparer.Ordinal),
             ["collisionPolicy"] = _collision.SelectedItem, ["analyzeOnly"] = _analyze.IsChecked == true,
             ["skipIfNormalized"] = _skip.IsChecked == true, ["normalizationTolerance"] = 0.5,
@@ -431,27 +435,46 @@ public sealed class MainWindow : Window
                     _rows.Add(row); _rowsPanel.Children.Add(row.View);
                 }
                 break;
+            case "run-start":
+                _workRows.Clear();
+                foreach (var row in _rows)
+                {
+                    row.WorkStatuses.Children.Clear();
+                    row.Status.IsVisible = true;
+                }
+                break;
+            case "file-start":
+                if (value.TryGetProperty("workId", out _)) UpdateWorkStatus(value, "開始");
+                break;
             case "progress":
+                if (value.TryGetProperty("workId", out _))
+                {
+                    UpdateWorkStatus(value, $"{value.GetProperty("phase").GetString()} {value.GetProperty("percent").GetDouble():0}%");
+                    break;
+                }
+                if (value.TryGetProperty("completed", out var completed))
+                {
+                    _progress.Value = value.GetProperty("percent").GetDouble();
+                    _status.Text = $"完了 {completed.GetInt32()} / {value.GetProperty("total").GetInt32()} 件";
+                    break;
+                }
                 if (value.TryGetProperty("percent", out var percent) && percent.ValueKind == JsonValueKind.Number) _progress.Value = Math.Clamp(percent.GetDouble(),0,100);
                 var phase = value.TryGetProperty("phase",out var p) ? p.GetString() : "処理中";
                 _status.Text = value.TryGetProperty("eta",out var eta) && eta.ValueKind == JsonValueKind.Number ? $"{phase} — この工程は残り約 {TimeSpan.FromSeconds(Math.Clamp(eta.GetDouble(), 0, 864000)).ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture)}" : $"{phase} — 残り時間を計算中…";
                 break;
             case "file-done":
+                if (value.TryGetProperty("workId", out _))
+                {
+                    UpdateWorkStatus(value, FileStatusText(value));
+                    break;
+                }
                 var filePath = value.GetProperty("inputPath").GetString();
                 foreach (var row in _rows.Where(r => r.Path == filePath))
                 {
                     var status = value.GetProperty("status").GetString();
                     if (row.Status.Text != "failed" || status == "failed")
                     {
-                        row.Status.Text = status == "skipped"
-                            ? value.TryGetProperty("skipReason", out var reasonCode) ? reasonCode.GetString() switch
-                            {
-                                "silent" => "無音のためスキップ",
-                                "already-compliant" => "正規化不要のためコピー",
-                                "collision" => "出力名の衝突でスキップ",
-                                _ => "スキップ（理由不明）"
-                            } : "スキップ（理由不明）"
-                            : status;
+                        row.Status.Text = FileStatusText(value);
                         if (value.GetProperty("message").GetString() is { } reason) ToolTip.SetTip(row.Status, reason);
                     }
                 }
@@ -488,6 +511,39 @@ public sealed class MainWindow : Window
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { _status.Text = "ログの保存に失敗しました。画面内のログをご確認ください。"; }
     }
+    private static string? FileStatusText(JsonElement value)
+    {
+        var status = value.GetProperty("status").GetString();
+        if (status != "skipped") return status;
+        return value.TryGetProperty("skipReason", out var reasonCode) ? reasonCode.GetString() switch
+        {
+            "silent" => "無音のためスキップ",
+            "already-compliant" => "正規化不要のためコピー",
+            "collision" => "出力名の衝突でスキップ",
+            _ => "スキップ（理由不明）"
+        } : "スキップ（理由不明）";
+    }
+
+    private void UpdateWorkStatus(JsonElement value, string? status)
+    {
+        var id = value.GetProperty("workId").GetInt32();
+        var key = (value.GetProperty("runId").GetString()!, id);
+        if (!_workRows.TryGetValue(key, out var work))
+        {
+            var path = value.GetProperty("inputPath").GetString();
+            var row = _rows.Find(candidate => candidate.Path == path);
+            if (row is null) return;
+            work = new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
+            _workRows.Add(key, work);
+            row.Status.IsVisible = false;
+            row.WorkStatuses.Children.Add(work);
+        }
+        var mode = value.GetProperty("mode").GetString() switch { "audio" => "音声 ", "video" => "動画 ", _ => string.Empty };
+        work.Text = $"[{id}] {mode}{status}";
+        if (value.TryGetProperty("message", out var reason) && reason.ValueKind == JsonValueKind.String)
+            ToolTip.SetTip(work, reason.GetString());
+    }
+
     private bool SaveSettings(bool confirmMigration = false)
     {
         if (!_ready) return false;
@@ -502,7 +558,7 @@ public sealed class MainWindow : Window
         try
         {
             _settings.Save(new SettingsValues(_input.Text, _output.Text,
-                _presets.SelectedItem as string ?? _saved.Values.LastPreset, mode, selection), _saved.ExtensionFields);
+                _presets.SelectedItem as string ?? _saved.Values.LastPreset, mode, selection, _maxParallelFiles), _saved.ExtensionFields);
             _lastMode = mode;
             return true;
         }
@@ -534,6 +590,7 @@ public sealed class MainWindow : Window
         public CheckBox Selected { get; } = new();
         public NumericUpDown Speed { get; } = new() { Minimum = 50, Maximum = 200, Increment = 10, Value = 100, Width = 130 };
         public TextBlock Status { get; } = new() { Text = "未処理", VerticalAlignment = VerticalAlignment.Center };
+        public StackPanel WorkStatuses { get; } = new() { Spacing = 2 };
         public TextBlock Details { get; } = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
         public Grid View { get; } = new() { ColumnDefinitions = new ColumnDefinitions("32,*,140,120"), ColumnSpacing = 8 };
 
@@ -568,7 +625,8 @@ public sealed class MainWindow : Window
             View.Children.Add(Selected);
             Grid.SetColumn(description, 1); View.Children.Add(description);
             Grid.SetColumn(Speed, 2); View.Children.Add(Speed);
-            Grid.SetColumn(Status, 3); View.Children.Add(Status);
+            var statuses = new StackPanel { Children = { Status, WorkStatuses } };
+            Grid.SetColumn(statuses, 3); View.Children.Add(statuses);
         }
     }
 }

@@ -102,6 +102,7 @@ function New-MediaNormalizerWorkerControl {
         RunId = $RunId
         EventSink = $null
         ExpectedProcesses = @{}
+        RetiredProcessAcks = @{}
         PendingProcessAcks = @{}
         ExpectedTemporaryPaths = @{}
         PendingTemporaryAcks = @{}
@@ -160,6 +161,16 @@ function New-MediaNormalizerWorkerControl {
                 'cancel' { $ioState.State.CancelRequested = $true }
                 'process-registration-ack' {
                     $token = [string]$message.processToken
+                    if ($ioState.Context.RetiredProcessAcks.ContainsKey($token)) {
+                        $expected = $ioState.Context.RetiredProcessAcks[$token]
+                        $ioState.Context.RetiredProcessAcks.Remove($token)
+                        if (-not $message.accepted -or [int]$message.processId -ne [int]$expected.processId -or
+                            ([DateTimeOffset]$message.processStartedAtUtc).UtcTicks -ne
+                            ([DateTimeOffset]$expected.processStartedAtUtc).UtcTicks) {
+                            throw '[RECOVERY_REQUIRED] host rejected or mismatched retired process identity.'
+                        }
+                        continue
+                    }
                     if (-not $ioState.Context.ExpectedProcesses.ContainsKey($token)) {
                         $ioState.Context.FatalError = 'Host acknowledged an unknown process identity.'
                         throw '[RECOVERY_REQUIRED] host acknowledged an unknown process identity.'
@@ -187,6 +198,11 @@ function New-MediaNormalizerWorkerControl {
                     if (-not $ioState.Context.ExpectedTemporaryPaths.ContainsKey($temporaryPath)) {
                         $ioState.Context.FatalError = 'Host acknowledged an unknown temporary output path.'
                         throw '[RECOVERY_REQUIRED] host acknowledged an unknown temporary output path.'
+                    }
+                    if ('retired' -ceq $ioState.Context.ExpectedTemporaryPaths[$temporaryPath]) {
+                        $ioState.Context.ExpectedTemporaryPaths.Remove($temporaryPath)
+                        if (-not $message.accepted) { throw '[RECOVERY_REQUIRED] host rejected retired temporary output.' }
+                        continue
                     }
                     if ($ioState.Context.PendingTemporaryAcks.ContainsKey($temporaryPath)) {
                         $ioState.Context.FatalError = 'Host sent a duplicate temporary output acknowledgement.'
@@ -405,13 +421,26 @@ function Get-MediaNormalizerWorkerBatch {
                 inputPath = $path; outputPath = $null; mode = $null; outputFormat = $null
                 action = $status; completedAt = (Get-Date).ToString('o'); error = $message
             })
-            Write-MediaNormalizerWorkerEvent ([ordered]@{
+            $done = [ordered]@{
                 schemaVersion = 1; type = 'file-done'; runId = $Options.RunId; inputPath = $path; outputPath = $null
                 status = $status; measurements = $null; skipReason = $null; message = $message
-            })
-            Write-MediaNormalizerWorkerEvent ([ordered]@{
+            }
+            $log = [ordered]@{
                 schemaVersion = 1; type = 'log'; runId = $Options.RunId; level = 'warning'; message = "$path — $message"
-            })
+            }
+            if ($Options.MaxParallelFiles -eq 2) {
+                $state.NextWorkId++
+                $state.ProgressCurrent++
+                $state.ProgressTotal++
+                $done.workId = $state.NextWorkId
+                $done.mode = $null
+                $log.workId = $state.NextWorkId
+                $log.mode = $null
+                $log.inputPath = $path
+                $log.message = "[$($state.NextWorkId)] $($log.message)"
+            }
+            Write-MediaNormalizerWorkerEvent $done
+            Write-MediaNormalizerWorkerEvent $log
         }
     }
     return @{ Groups = $groups; Inventories = $inventories; Protected = (New-MediaNormalizerInputProtection -Paths @($currentPaths)) }
@@ -439,6 +468,7 @@ function ConvertTo-MediaNormalizerWorkerOptions {
         Bitrate = [string]$Command.bitrate
         SampleRate = [string]$Command.sampleRate
         CollisionPolicy = [string]$Command.collisionPolicy
+        MaxParallelFiles = if ($Command.Contains('maxParallelFiles')) { [int]$Command.maxParallelFiles } else { Get-MediaNormalizerDefaultMaxParallelFiles }
         SpeedPercent = [int]$Command.speedPercent
         SpeedPercentByPath = $speedByPath
         AudioOutputFormat = $audioFormat
@@ -491,12 +521,20 @@ function Invoke-MediaNormalizerWorkerNormalize {
         if ($planned) {
             $batch = Get-MediaNormalizerWorkerBatch -Command $Command -Options $options -Control $control -Totals $totals
             $modes = @($batch.Groups.Keys | Where-Object { $batch.Groups[$_].Count -gt 0 })
+            if ($options.MaxParallelFiles -eq 2) {
+                $percent = if ($state.ProgressTotal -gt 0) { 100.0 * $state.ProgressCurrent / $state.ProgressTotal } else { 0.0 }
+                Write-MediaNormalizerWorkerEvent ([ordered]@{
+                    schemaVersion = 1; type = 'progress'; runId = $options.RunId; inputPath = $null
+                    eta = $null; phase = 'overall'; percent = $percent; completed = $state.ProgressCurrent; total = $state.ProgressTotal
+                })
+            }
         } else {
             $modes = if ($options.Mode -eq 'both') {
                 if ($options.AnalyzeOnly) { @('audio') } else { @('audio', 'video') }
             } else { @($options.Mode) }
         }
         foreach ($mode in $modes) {
+            if ($workerContext.RecoveryRequired) { break }
             $parameters = @{
                 State = $state
                 Mode = $mode
@@ -509,6 +547,7 @@ function Invoke-MediaNormalizerWorkerNormalize {
                 Bitrate = $options.Bitrate
                 SampleRate = $options.SampleRate
                 CollisionPolicy = $options.CollisionPolicy
+                MaxParallelFiles = $options.MaxParallelFiles
                 SpeedPercent = $options.SpeedPercent
                 SpeedPercentByPath = $options.SpeedPercentByPath
                 AudioOutputFormat = $options.AudioOutputFormat

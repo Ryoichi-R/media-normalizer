@@ -8,6 +8,7 @@ param(
     [ValidateSet('audio', 'video', 'both')][string]$Mode = 'audio',
     [string]$Preset = 'デフォルト',
     [int]$SpeedPercent = 100,
+    [ValidateSet('1', '2')][string]$MaxParallelFiles,
     [ValidateSet('mp3', 'm4a', 'aac', 'flac', 'wav', 'opus', 'ogg')]
     [string]$AudioOutputFormat = 'mp3',
     [switch]$AnalyzeOnly,
@@ -64,7 +65,7 @@ if ($Cli) {
         Write-Host "[ERROR] CLI モードでは次のパラメータが必須です: $($missing -join ', ')" -ForegroundColor Red
         Write-Host ''
         Write-Host '使い方:' -ForegroundColor Yellow
-        Write-Host '  media-normalizer.ps1 -Cli -InputPath <ファイル/フォルダ> -OutputDir <出力フォルダ> [-Mode audio|video|both] [-AudioOutputFormat mp3|m4a|aac|flac|wav|opus|ogg] [-AnalyzeOnly]'
+        Write-Host '  media-normalizer.ps1 -Cli -InputPath <ファイル/フォルダ> -OutputDir <出力フォルダ> [-Mode audio|video|both] [-AudioOutputFormat mp3|m4a|aac|flac|wav|opus|ogg] [-MaxParallelFiles 1|2] [-AnalyzeOnly]'
         Write-Host ''
         Write-Host '例:'
         Write-Host '  media-normalizer.ps1 -Cli -InputPath "C:\media\in" -OutputDir "C:\media\out" -Mode both -Preset "デフォルト" -AudioOutputFormat flac'
@@ -94,6 +95,7 @@ if ($Cli) {
             'Mode',
             'Preset',
             'SpeedPercent',
+            'MaxParallelFiles',
             'AudioOutputFormat',
             'AnalyzeOnly',
             'SkipIfNormalized',

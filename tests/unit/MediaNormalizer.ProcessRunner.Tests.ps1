@@ -155,7 +155,7 @@ Describe 'Get-MediaInventory / Get-MediaLoudnessAnalysis から Invoke-MediaNorm
 }
 
 Describe 'Invoke-MediaNormalizerProcess 本体' -Tag 'WindowsOnly' {
-    It '正常終了時に RunningProcess / CurrentPhase / PhaseProgressPercent を解除する' {
+    It '正常終了時に process registry / CurrentPhase / PhaseProgressPercent を解除する' {
         InModuleScope MediaNormalizer.Core {
             $state = New-MediaNormalizerState
             $result = Invoke-MediaNormalizerProcess `
@@ -167,7 +167,7 @@ Describe 'Invoke-MediaNormalizerProcess 本体' -Tag 'WindowsOnly' {
                 -SleepMilliseconds 0
 
             $result.ExitCode | Should -Be 0
-            $state.RunningProcess | Should -BeNullOrEmpty
+            $state.Processes.Count | Should -Be 0
             $state.CurrentPhase | Should -BeNullOrEmpty
             $state.PhaseProgressPercent | Should -Be (-1.0)
         }
@@ -184,7 +184,7 @@ Describe 'Invoke-MediaNormalizerProcess 本体' -Tag 'WindowsOnly' {
                 -CliMode `
                 -SleepMilliseconds 0 } | Should -Throw
 
-            $state.RunningProcess | Should -BeNullOrEmpty
+            $state.Processes.Count | Should -Be 0
             $state.CurrentPhase | Should -BeNullOrEmpty
             $state.PhaseProgressPercent | Should -Be (-1.0)
         }

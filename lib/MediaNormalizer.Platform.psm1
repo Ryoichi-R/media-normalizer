@@ -481,4 +481,6 @@ function Resolve-MediaNormalizerDirectoryPath {
     return $resolved
 }
 
-Export-ModuleMember -Function Resolve-MediaNormalizerDirectoryPath, Get-MediaNormalizerFileIdentity, Get-MediaNormalizerPlatform, Get-MediaNormalizerRuntimeExecutablePath, Get-MediaNormalizerBinaryArchitecture, Assert-MediaNormalizerWritablePath, Get-MediaNormalizerStoragePath, Resolve-MediaNormalizerCommand, Stop-MediaNormalizerProcessTree
+function Get-MediaNormalizerDefaultMaxParallelFiles { return 1 }
+
+Export-ModuleMember -Function Get-MediaNormalizerDefaultMaxParallelFiles, Resolve-MediaNormalizerDirectoryPath, Get-MediaNormalizerFileIdentity, Get-MediaNormalizerPlatform, Get-MediaNormalizerRuntimeExecutablePath, Get-MediaNormalizerBinaryArchitecture, Assert-MediaNormalizerWritablePath, Get-MediaNormalizerStoragePath, Resolve-MediaNormalizerCommand, Stop-MediaNormalizerProcessTree

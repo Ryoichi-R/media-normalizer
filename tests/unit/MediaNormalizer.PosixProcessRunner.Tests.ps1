@@ -57,7 +57,7 @@ exit 6
         [IO.File]::SetUnixFileMode($toolPath, [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor [IO.UnixFileMode]::UserExecute)
         $state = [pscustomobject]@{
             CancelRequested = $false
-            RunningProcess = $null
+            Processes = @{}
             ProgressCurrent = 0
             ProgressTotal = 0
             CurrentPhase = $null
@@ -140,7 +140,7 @@ exit 6
         $source.CancelAfter(300)
         $state = [pscustomobject]@{
             CancelRequested = $false
-            RunningProcess = $null
+            Processes = @{}
             ProgressCurrent = 0
             ProgressTotal = 0
             CurrentPhase = $null
@@ -158,11 +158,11 @@ exit 6
                     -SleepMilliseconds 20 -CancellationToken $t
             }
             $result.ExitCode | Should -Not -Be 0
-            $state.RunningProcess | Should -BeNullOrEmpty
+            $state.Processes.Count | Should -Be 0
             $sentinel.HasExited | Should -BeFalse
         } finally {
-            if ($state.RunningProcess -and -not $state.RunningProcess.HasExited) {
-                Stop-MediaNormalizerProcessTree -RootProcessId $state.RunningProcess.Id -GracePeriodSeconds 1 | Out-Null
+            if ($state.Processes[0].Process -and -not $state.Processes[0].Process.HasExited) {
+                Stop-MediaNormalizerProcessTree -RootProcessId $state.Processes[0].Process.Id -GracePeriodSeconds 1 | Out-Null
             }
             if ($sentinel -and -not $sentinel.HasExited) { $sentinel.Kill(); $sentinel.WaitForExit() }
             if ($sentinel) { $sentinel.Dispose() }

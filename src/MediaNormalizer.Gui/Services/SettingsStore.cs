@@ -6,7 +6,7 @@ using System.Text.Json;
 namespace MediaNormalizer.Gui.Services;
 
 /// <summary>Values recognized by Settings schema version 2.</summary>
-public sealed record SettingsValues(string? InputDir, string? OutputDir, string? LastPreset, string? LastMode, string? LastOutputSelection = null)
+public sealed record SettingsValues(string? InputDir, string? OutputDir, string? LastPreset, string? LastMode, string? LastOutputSelection = null, int MaxParallelFiles = SettingsStore.DefaultMaxParallelFiles)
 {
     public static SettingsValues Default => new(string.Empty, string.Empty, "デフォルト", "audio");
 }
@@ -29,8 +29,9 @@ public sealed record SettingsReadResult(
 public sealed class SettingsStore
 {
     public const int CurrentSchemaVersion = 2;
+    public const int DefaultMaxParallelFiles = 1;
 
-    private static readonly string[] CanonicalFieldNames = ["version", "inputDir", "outputDir", "lastPreset", "lastMode", "lastOutputSelection"];
+    private static readonly string[] CanonicalFieldNames = ["version", "inputDir", "outputDir", "lastPreset", "lastMode", "lastOutputSelection", "maxParallelFiles"];
     private static readonly string[] OutputSelections =
         ["auto", "mp4", "original-video", "audio-and-video", "mp3", "m4a", "aac", "flac", "wav", "opus", "ogg"];
 
@@ -154,7 +155,7 @@ public sealed class SettingsStore
             if (hasSavedMode)
                 values = values with { LastMode = modeElement.GetString()!.ToLowerInvariant() };
             var hasOutput = TryFindProperty(root, "lastOutputSelection", out var outputSelection);
-            var warnings = Array.Empty<string>();
+            var warnings = new List<string>();
             if (hasOutput)
             {
                 var selection = outputSelection.ValueKind == JsonValueKind.String ? outputSelection.GetString() : null;
@@ -162,8 +163,16 @@ public sealed class SettingsStore
                 else
                 {
                     values = values with { LastOutputSelection = "auto" };
-                    warnings = ["[WARN ] 保存された出力形式が不正なため「自動」で起動します。"];
+                    warnings.Add("[WARN ] 保存された出力形式が不正なため「自動」で起動します。");
                 }
+            }
+
+            if (TryFindProperty(root, "maxParallelFiles", out var parallel))
+            {
+                if (parallel.ValueKind == JsonValueKind.Number && parallel.TryGetInt32(out var count) && count is 1 or 2)
+                    values = values with { MaxParallelFiles = count };
+                else
+                    warnings.Add($"[WARN ] 保存された同時処理ファイル数が不正なため、既定の {values.MaxParallelFiles} 件で起動します。");
             }
 
             if (version < 2 && legacyAutoDefaults is not null)
@@ -186,13 +195,16 @@ public sealed class SettingsStore
     public void Save(SettingsValues values, IReadOnlyDictionary<string, JsonElement>? extensionFields = null)
     {
         ArgumentNullException.ThrowIfNull(values);
+        if (values.MaxParallelFiles is not (1 or 2))
+            throw new ArgumentOutOfRangeException(nameof(values), "MaxParallelFiles must be 1 or 2.");
 
         var payload = new Dictionary<string, object?>(StringComparer.Ordinal)
         {
             ["version"] = CurrentSchemaVersion,
             ["inputDir"] = values.InputDir,
             ["outputDir"] = values.OutputDir,
-            ["lastPreset"] = values.LastPreset
+            ["lastPreset"] = values.LastPreset,
+            ["maxParallelFiles"] = values.MaxParallelFiles
         };
         if (values.LastMode is not null) payload["lastMode"] = values.LastMode;
         if (values.LastOutputSelection is not null) payload["lastOutputSelection"] = values.LastOutputSelection;

@@ -149,7 +149,7 @@ function Test-MediaNormalizerWorkerMessage {
                     $required = @($required | Where-Object { $_ -ne 'mode' }) +
                         @('outputSelection', 'inputRoot', 'scanPaths', 'protectedInputs', 'plannedFiles')
                 }
-                $allowed = $required + @('speedPercentByPath', 'reportPath')
+                $allowed = $required + @('speedPercentByPath', 'reportPath', 'maxParallelFiles')
             }
             'cancel' { $required = $idRequired + @('runId'); $allowed = $required }
             'process-registration-ack' { $required = $idRequired + @('runId', 'processToken', 'processId', 'processStartedAtUtc', 'accepted'); $allowed = $required + @('reason') }
@@ -218,6 +218,11 @@ function Test-MediaNormalizerWorkerMessage {
                     @($data.plannedFiles | Where-Object { -not (Test-MediaNormalizerWorkerOutputRow $_) }).Count -gt 0)) {
                     $errors.Add('planned normalize fields are invalid')
                 }
+                if ($data.Contains('maxParallelFiles') -and
+                    (-not (Test-MediaNormalizerWorkerNumber $data.maxParallelFiles -Integer) -or
+                        $data.maxParallelFiles -notin @(1, 2))) {
+                    $errors.Add('maxParallelFiles must be 1 or 2')
+                }
                 if ($data.Contains('speedPercentByPath')) {
                     if ($data.speedPercentByPath -isnot [Collections.IDictionary]) { $errors.Add('speedPercentByPath must be an object') }
                     else {
@@ -275,12 +280,38 @@ function Test-MediaNormalizerWorkerMessage {
                 return New-MediaNormalizerWorkerValidationResult $errors
             }
         }
+        if ($name -in @('file-start', 'progress', 'log', 'file-done', 'error')) {
+            $allowed += @('workId', 'mode')
+            if ($name -eq 'log') { $allowed += 'inputPath' }
+            if ($name -eq 'progress') { $allowed += @('completed', 'total') }
+        }
         $errors = Get-MediaNormalizerWorkerShapeErrors -Message $data -Required $required -Allowed $allowed
         if ($errors.Count -gt 0) { return New-MediaNormalizerWorkerValidationResult $errors }
         if ($name -in @('capabilities-result', 'scan-result')) {
             if (-not (Test-MediaNormalizerWorkerGuid $data.id)) { $errors.Add('id must be a UUID') }
         } elseif ($name -ne 'error') {
             if (-not (Test-MediaNormalizerWorkerGuid $data['runId'])) { $errors.Add('runId must be a UUID') }
+        }
+        if ($data.Contains('workId') -or $data.Contains('mode') -and $name -in @('file-start', 'progress', 'log', 'file-done', 'error')) {
+            if (-not (Test-MediaNormalizerWorkerNumber $data['workId'] -Integer) -or $data['workId'] -lt 1 -or
+                $data['workId'] -gt [int]::MaxValue -or -not $data.Contains('mode') -or
+                -not (Test-MediaNormalizerWorkerGuid $data['runId']) -or
+                -not (Test-MediaNormalizerWorkerString $data['inputPath'])) {
+                $errors.Add('workId requires a positive integer, mode, runId and inputPath')
+            } elseif (-not (Test-MediaNormalizerWorkerEnum $data['mode'] @('audio', 'video')) -and
+                -not ($null -eq $data['mode'] -and $name -in @('file-done', 'log', 'error'))) {
+                $errors.Add('work mode is invalid')
+            }
+        }
+        if ($name -eq 'progress' -and ($data.Contains('completed') -or $data.Contains('total'))) {
+            if ($data.Contains('workId') -or $data.phase -cne 'overall' -or $null -ne $data.eta -or
+                $null -ne $data['inputPath'] -or
+                -not (Test-MediaNormalizerWorkerNumber $data['completed'] -Integer) -or
+                -not (Test-MediaNormalizerWorkerNumber $data['total'] -Integer) -or
+                $data['completed'] -lt 0 -or $data['total'] -lt $data['completed'] -or
+                $data['total'] -gt [int]::MaxValue) {
+                $errors.Add('overall progress counts are invalid')
+            }
         }
         switch ($name) {
             'capabilities-result' {

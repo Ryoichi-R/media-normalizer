@@ -45,6 +45,16 @@ try
     var invalidOutput = roundTripStore.Read();
     Require(!invalidOutput.RequiresOutputMigration && invalidOutput.Values.LastOutputSelection == "auto" && invalidOutput.Warnings.Count == 1,
         "An invalid output selection uses auto and emits a warning.");
+    roundTripStore.Save(editedValues with { MaxParallelFiles = 2 }, extensionResult.ExtensionFields);
+    Require(roundTripStore.Read().Values.MaxParallelFiles == 2, "An explicit concurrency of two must survive restart.");
+    foreach (var invalidConcurrency in new[] { "0", "3", "\"2\"", "1.5", "true", "null" })
+    {
+        File.WriteAllText(roundTripPath, "{\"version\":2,\"maxParallelFiles\":" + invalidConcurrency + "}");
+        var invalidParallel = roundTripStore.Read();
+        Require(invalidParallel.Values.MaxParallelFiles == SettingsStore.DefaultMaxParallelFiles && invalidParallel.Warnings.Count == 1,
+            "An invalid concurrency value must use the default and emit one warning.");
+    }
+
     var futureResult = new SettingsStore(Path.Combine(fixtureRoot, "settings-v99-future.json")).Read(defaults);
     Require(futureResult.Values == defaults && futureResult.ExtensionFields.Count == 0 && futureResult.Warnings.Count == 1,
         "Future schema fallback did not match the PowerShell contract.");

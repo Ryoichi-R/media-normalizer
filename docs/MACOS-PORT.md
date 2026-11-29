@@ -232,3 +232,15 @@ True Peak 上限以下である場合に確定します。失敗した行には�
 `file-done.skipReason` と `run-done.skipReasonCounts` を送ります。新しい GUI は
 旧イベントも読み取り、理由の記録がないスキップは「理由不明」と表示します。
 旧 GUI は追加項目を拒否するため、GUI と worker は同じ製品版を組み合わせてください。
+
+
+## 1.3.0 のファイル並列処理
+
+GUIの設定とCLIの `-MaxParallelFiles 1|2` は同じ既定値（1件）を使用します。
+workerの normalize コマンドでは `maxParallelFiles` を省略できます。
+2件設定では、個別イベントに実行内で一意の `workId` と `mode` を追加します。
+事前検査でモードを決定できなかった作業は `mode: null` を返します。
+全体進捗の `completed` と `total` には事前検査の失敗・取消分も含みます。
+
+同梱のGUIとworkerは引き続き schema 1 を使用します。厳密な項目検証があるため、
+GUIとworkerには同じ製品版を使用してください。
